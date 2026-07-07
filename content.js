@@ -5,6 +5,14 @@
   const DEFAULT_PASSWORD = '';
   const DEFAULT_USERNAME = '';
 
+  function shouldPreferScopedCommentFill() {
+    if (isBloggerCommentFrame()) return true;
+    if (hasBloggerCommentIframe()) return true;
+    if (findLikelyCommentTextarea({ allowGenericFallback: false })) return true;
+    if (findCommentForm()) return true;
+    return findCommentTriggerElements().length > 0;
+  }
+
   async function fillInputs() {
     const WEBSITE = await getWebsiteUrl();
     const userProfile = await getUserProfile();
@@ -13,6 +21,13 @@
     const PASSWORD = userProfile.password;
     const allInputs = Array.from(document.querySelectorAll('input'));
     const allTextareas = Array.from(document.querySelectorAll('textarea'));
+    const preferScopedCommentFill = shouldPreferScopedCommentFill();
+
+    if (preferScopedCommentFill) {
+      console.log('[AutoComment] 检测到评论页上下文，跳过全局输入框自动填充，改为仅填评论表单');
+      await ensureAllCommentFormFieldsFilled('', true);
+      return;
+    }
 
     // 填邮箱（全局优先填第一个看起来像 Email 的输入框）
     const emailCandidates = allInputs.filter((input) => {
@@ -357,22 +372,232 @@
   }
 
   // ====== AI 生成配置 ======
-  const QWEN_API_BASE = 'https://jieyunsang.cn/api';
+  async function fillInputWithVerification(input, value, fieldName) {
+    if (!input || !value) return;
+
+    setValueRobust(input, value);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    let currentValue = String(input.value || '').trim();
+    if (currentValue === String(value).trim()) {
+      return;
+    }
+
+    console.log(`[AutoComment] ${fieldName} fallback fill triggered`, {
+      expected: value,
+      actual: currentValue,
+      name: input.name,
+      id: input.id,
+      type: input.type
+    });
+
+    setValue(input, value);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    currentValue = String(input.value || '').trim();
+    if (currentValue === String(value).trim()) {
+      return;
+    }
+
+    try {
+      input.focus();
+      if (typeof input.click === 'function') {
+        input.click();
+      }
+    } catch (_) {}
+
+    setValue(input, value);
+  }
+
+  function isVisibleFillableInput(input) {
+    if (!input || input.tagName !== 'INPUT') return false;
+    const type = String(input.type || '').toLowerCase();
+    if (['hidden', 'submit', 'button', 'reset', 'checkbox', 'radio', 'file', 'image'].includes(type)) {
+      return false;
+    }
+    if (input.disabled || input.readOnly) return false;
+
+    const style = window.getComputedStyle ? window.getComputedStyle(input) : null;
+    if (style && (style.display === 'none' || style.visibility === 'hidden')) {
+      return false;
+    }
+    if (input.getAttribute('aria-hidden') === 'true') return false;
+
+    const rect = input.getBoundingClientRect ? input.getBoundingClientRect() : null;
+    if (rect && rect.width <= 0 && rect.height <= 0) {
+      return false;
+    }
+
+    return true;
+  }
+
+  function getInputContextText(input, form) {
+    if (!input) return '';
+    const parts = [
+      input.name,
+      input.id,
+      input.type,
+      input.className,
+      input.placeholder,
+      input.getAttribute && input.getAttribute('aria-label'),
+      input.getAttribute && input.getAttribute('autocomplete'),
+      input.title
+    ];
+
+    if (input.labels && input.labels.length) {
+      parts.push(Array.from(input.labels).map((label) => label.textContent || '').join(' '));
+    }
+
+    const parentLabel = input.closest && input.closest('label');
+    if (parentLabel) {
+      parts.push(parentLabel.textContent || '');
+    }
+
+    const wrapper = input.closest && input.closest('p, div, li, td, .form-group, .field, .comment-form-author, .comment-form-email, .comment-form-url');
+    if (wrapper) {
+      const label = wrapper.querySelector('label');
+      if (label) {
+        parts.push(label.textContent || '');
+      } else {
+        parts.push((wrapper.textContent || '').slice(0, 120));
+      }
+    }
+
+    if (form && form !== input.form) {
+      parts.push(form.id || '', form.className || '');
+    }
+
+    return parts
+      .filter(Boolean)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+  }
+
+  function scoreCommentFormInput(input, form, kind) {
+    if (!isVisibleFillableInput(input)) return -1;
+
+    const type = String(input.type || '').toLowerCase();
+    const text = getInputContextText(input, form);
+    const autocomplete = String(input.getAttribute && input.getAttribute('autocomplete') || '').toLowerCase();
+    let score = 0;
+
+    if (kind === 'name') {
+      if (autocomplete.includes('name')) score += 45;
+      if (/(^|\s)(author|name|your-name|fullname|full-name|display-name)(\s|$)/.test(text)) score += 40;
+      if (/(name|author|fullname|full name|display name|nickname|screen name|your name|nom|nombre)/.test(text)) score += 26;
+      if (/(email|e-mail|mail|website|url|site|web)/.test(text)) score -= 35;
+      if (type === 'text' || type === '') score += 8;
+    }
+
+    if (kind === 'email') {
+      if (type === 'email') score += 55;
+      if (autocomplete.includes('email')) score += 45;
+      if (/(^|\s)(email|e-mail|mail|your-email|your_mail)(\s|$)/.test(text)) score += 40;
+      if (/(email|e-mail|mail|correo)/.test(text)) score += 25;
+      if (/(website|url|site|web|name|author)/.test(text)) score -= 20;
+    }
+
+    if (kind === 'website') {
+      if (type === 'url') score += 55;
+      if (autocomplete.includes('url') || autocomplete.includes('website')) score += 40;
+      if (/(^|\s)(url|website|site|homepage|home-page|web)(\s|$)/.test(text)) score += 40;
+      if (/(website|site|homepage|home page|blog|url|web address|webseite|sitio web)/.test(text)) score += 22;
+      if (/(email|e-mail|mail|name|author)/.test(text)) score -= 20;
+    }
+
+    return score;
+  }
+
+  function findBestCommentFormInput(form, kind) {
+    if (!form) return null;
+    const candidates = Array.from(form.querySelectorAll('input'));
+    let best = null;
+    let bestScore = -1;
+
+    candidates.forEach((input) => {
+      const score = scoreCommentFormInput(input, form, kind);
+      if (score > bestScore) {
+        best = input;
+        bestScore = score;
+      }
+    });
+
+    return bestScore >= 18 ? best : null;
+  }
+
   const WEBSITE_URL_STORAGE_KEY = 'promotion_website_url';
   const WEBSITE_CONTENT_STORAGE_KEY = 'promotion_website_content';
   const USER_NAME_STORAGE_KEY = 'auto_fill_user_name';
   const USER_EMAIL_STORAGE_KEY = 'auto_fill_user_email';
   const USER_PASSWORD_STORAGE_KEY = 'auto_fill_user_password';
-  const USER_ID_STORAGE_KEY = 'auto_comment_user_id';
   const PROMPT_FIELD_VALUES_STORAGE_KEY = 'auto_fill_prompt_field_values';
+  const MANUAL_BLOGGER_BRIDGE_TASK_KEY = 'manual_blogger_bridge_task';
+  const MANUAL_BLOGGER_BRIDGE_RESPONSE_KEY = 'manual_blogger_bridge_response';
+
+  function isBloggerCommentFrame() {
+    const host = String(window.location.hostname || '').toLowerCase();
+    const href = String(window.location.href || '').toLowerCase();
+    return host === 'www.blogger.com' && href.includes('/comment/frame/');
+  }
+
+  function hasBloggerCommentIframe() {
+    return !!document.querySelector('iframe#comment-editor, iframe[src*="blogger.com/comment/frame/"]');
+  }
+
+  function normalizeComparableUrl(urlLike) {
+    try {
+      const url = new URL(String(urlLike || '').trim());
+      url.hash = '';
+      if (url.pathname !== '/' && url.pathname.endsWith('/')) {
+        url.pathname = url.pathname.replace(/\/+$/, '');
+      }
+      return url.toString();
+    } catch (_) {
+      return String(urlLike || '').trim();
+    }
+  }
+
+  function getBloggerFrameParentPageCandidates() {
+    if (!isBloggerCommentFrame()) return [];
+    const candidates = [];
+    const referrer = String(document.referrer || '').trim();
+    if (referrer) candidates.push(referrer);
+    try {
+      const parsed = new URL(window.location.href);
+      const origin = parsed.searchParams.get('origin');
+      if (origin) candidates.push(origin);
+    } catch (_) {}
+    return Array.from(new Set(candidates.filter(Boolean)));
+  }
+
+  function isManualBloggerBridgeTaskForCurrentFrame(task) {
+    if (!isBloggerCommentFrame() || !task || !task.pageUrl) return false;
+    const taskPageUrl = normalizeComparableUrl(task.pageUrl);
+    if (!taskPageUrl) return false;
+
+    let taskOrigin = '';
+    try {
+      taskOrigin = new URL(taskPageUrl).origin;
+    } catch (_) {}
+
+    return getBloggerFrameParentPageCandidates().some((candidate) => {
+      const normalizedCandidate = normalizeComparableUrl(candidate);
+      if (!normalizedCandidate) return false;
+      if (normalizedCandidate === taskPageUrl) return true;
+      if (!taskOrigin) return false;
+      try {
+        return new URL(normalizedCandidate).origin === taskOrigin;
+      } catch (_) {
+        return false;
+      }
+    });
+  }
 
   // ====== 批量任务设置（从 storage.local 读取）======
   const BATCH_SETTINGS_KEY = 'batch_task_settings';
   const BATCH_URLS_KEY = 'batch_task_urls';
-
-  // ====== 积分系统配置 ======
-  const POINTS_API_BASE = 'https://jieyunsang.cn/api';
-  const POINTS_COST_PER_GENERATION = 1;
 
   // ====== 防重复生成配置 ======
   const DOMAIN_COOLDOWN_MS = 24 * 60 * 60 * 1000;
@@ -395,63 +620,32 @@
     return extractDomain(window.location.href);
   }
 
-  // ====== 积分系统函数 ======
+// ====== AI 调用 ======
 
-  // 从 chrome.storage.sync 读取用户ID（由管理员线下分配）
-  function getUserId() {
-    return new Promise((resolve) => {
-      if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.sync) {
-        resolve('');
-        return;
-      }
-      chrome.storage.sync.get([USER_ID_STORAGE_KEY], (result) => {
-        if (chrome.runtime && chrome.runtime.lastError) {
-          console.error('读取用户ID失败：', chrome.runtime.lastError);
-          resolve('');
-          return;
+  async function requestAiGeneration(payload) {
+    if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) {
+      throw new Error('当前环境不支持扩展消息通信。');
+    }
+
+    return new Promise((resolve, reject) => {
+      chrome.runtime.sendMessage(
+        {
+          type: 'GENERATE_PROMOTION_COPY',
+          payload
+        },
+        (response) => {
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message || 'AI 调用失败'));
+            return;
+          }
+          if (!response || !response.ok) {
+            reject(new Error((response && response.error) || 'AI 调用失败'));
+            return;
+          }
+          resolve(String(response.text || '').trim());
         }
-        const userId = result && typeof result[USER_ID_STORAGE_KEY] === 'string'
-          ? result[USER_ID_STORAGE_KEY].trim()
-          : '';
-        resolve(userId);
-      });
+      );
     });
-  }
-
-  // 查询积分余额
-  async function getPointsBalance() {
-    const userId = await getUserId();
-    if (!userId) {
-      return 0;
-    }
-    try {
-      const response = await fetch(`${POINTS_API_BASE}/get-points?userId=${encodeURIComponent(userId)}`);
-      const data = await response.json();
-      return data.success ? data.points : 0;
-    } catch (e) {
-      console.error('查询积分失败:', e);
-      return 0;
-    }
-  }
-
-  // 扣减积分
-  async function deductPoints(points) {
-    const userId = await getUserId();
-    if (!userId) {
-      return { success: false, error: '用户ID未配置，请在选项页面填写用户ID' };
-    }
-    try {
-      const response = await fetch(`${POINTS_API_BASE}/deduct-points`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId, points })
-      });
-      const data = await response.json();
-      return data;
-    } catch (e) {
-      console.error('扣减积分失败:', e);
-      return { success: false, error: e.message };
-    }
   }
 
   // 最近一次 AI 生成的推广文案（用于页面自动填充 & 浮动窗口回显）
@@ -507,12 +701,60 @@
   }
 
   // 从 chrome.storage.sync 中异步获取推广网站地址
+  function getMergedSettingsValues(keys) {
+    return new Promise((resolve) => {
+      if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.sync) {
+        resolve({});
+        return;
+      }
+
+      chrome.storage.sync.get(keys, (syncResult) => {
+        const syncError = chrome.runtime && chrome.runtime.lastError ? chrome.runtime.lastError : null;
+        if (syncError) {
+          console.error('Failed to read sync settings:', syncError);
+        }
+
+        if (!chrome.storage.local) {
+          resolve(syncError ? {} : (syncResult || {}));
+          return;
+        }
+
+        chrome.storage.local.get(keys, (localResult) => {
+          if (chrome.runtime && chrome.runtime.lastError) {
+            console.error('Failed to read local settings:', chrome.runtime.lastError);
+            resolve(syncError ? {} : (syncResult || {}));
+            return;
+          }
+
+          resolve({
+            ...(localResult || {}),
+            ...(syncError ? {} : (syncResult || {}))
+          });
+        });
+      });
+    });
+  }
+
   function getWebsiteUrl() {
     return new Promise((resolve) => {
       if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.sync) {
         resolve('');
         return;
       }
+      getMergedSettingsValues([WEBSITE_URL_STORAGE_KEY, PROMPT_FIELD_VALUES_STORAGE_KEY]).then((result) => {
+        const savedUrl = result && typeof result[WEBSITE_URL_STORAGE_KEY] === 'string'
+          ? result[WEBSITE_URL_STORAGE_KEY].trim()
+          : '';
+        const legacyUrl = pickLegacyPromptValue(result && result[PROMPT_FIELD_VALUES_STORAGE_KEY], [
+          '缃戠珯閾炬帴',
+          '缃戝潃',
+          'website link',
+          'website url',
+          'url'
+        ]);
+        resolve(savedUrl || legacyUrl);
+      });
+      return;
       chrome.storage.sync.get([WEBSITE_URL_STORAGE_KEY, PROMPT_FIELD_VALUES_STORAGE_KEY], (result) => {
         if (chrome.runtime && chrome.runtime.lastError) {
           console.error('读取推广网站地址失败：', chrome.runtime.lastError);
@@ -540,6 +782,20 @@
         resolve('');
         return;
       }
+      getMergedSettingsValues([WEBSITE_CONTENT_STORAGE_KEY, PROMPT_FIELD_VALUES_STORAGE_KEY]).then((result) => {
+        const savedContent = result && typeof result[WEBSITE_CONTENT_STORAGE_KEY] === 'string'
+          ? result[WEBSITE_CONTENT_STORAGE_KEY].trim()
+          : '';
+        const legacyContent = pickLegacyPromptValue(result && result[PROMPT_FIELD_VALUES_STORAGE_KEY], [
+          '缃戠珯鍐呭',
+          '缃戠珯浠嬬粛',
+          'website content',
+          'site content',
+          'description'
+        ]);
+        resolve(savedContent || legacyContent);
+      });
+      return;
       chrome.storage.sync.get([WEBSITE_CONTENT_STORAGE_KEY, PROMPT_FIELD_VALUES_STORAGE_KEY], (result) => {
         if (chrome.runtime && chrome.runtime.lastError) {
           console.error('读取推广网站内容失败：', chrome.runtime.lastError);
@@ -562,15 +818,84 @@
   }
 
   // 从 chrome.storage.sync 中异步获取用户的姓名 / 邮箱 / 密码
+  function buildFallbackIdentityFromWebsite(rawWebsiteUrl) {
+    const fallback = { name: '', email: '' };
+    const websiteUrl = String(rawWebsiteUrl || '').trim();
+    if (!websiteUrl) return fallback;
+
+    try {
+      const parsed = new URL(websiteUrl);
+      const hostname = String(parsed.hostname || '').toLowerCase().replace(/^www\./, '');
+      if (!hostname) return fallback;
+
+      const rootLabel = hostname.split('.').filter(Boolean)[0] || '';
+      const normalizedName = rootLabel
+        .replace(/[-_]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .replace(/\b\w/g, (ch) => ch.toUpperCase());
+
+      fallback.name = normalizedName || hostname;
+      fallback.email = `contact@${hostname}`;
+      return fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
   function getUserProfile() {
     return new Promise((resolve) => {
       if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.sync) {
         resolve({ name: DEFAULT_USERNAME, email: DEFAULT_EMAIL, password: DEFAULT_PASSWORD });
         return;
       }
+      const storageKeys = [
+        USER_NAME_STORAGE_KEY,
+        USER_EMAIL_STORAGE_KEY,
+        USER_PASSWORD_STORAGE_KEY,
+        WEBSITE_URL_STORAGE_KEY
+      ];
+
       chrome.storage.sync.get(
-        [USER_NAME_STORAGE_KEY, USER_EMAIL_STORAGE_KEY, USER_PASSWORD_STORAGE_KEY],
+        storageKeys,
         (result) => {
+          const syncError = chrome.runtime && chrome.runtime.lastError ? chrome.runtime.lastError : null;
+          if (syncError) {
+            console.error('Failed to read sync user profile:', syncError);
+          }
+
+          const finalize = (localResult = {}) => {
+            const merged = Object.assign({}, localResult || {}, syncError ? {} : (result || {}));
+            const fallbackIdentity = buildFallbackIdentityFromWebsite(merged[WEBSITE_URL_STORAGE_KEY]);
+
+            let name = merged && typeof merged[USER_NAME_STORAGE_KEY] === 'string'
+              ? merged[USER_NAME_STORAGE_KEY].trim() : '';
+            let email = merged && typeof merged[USER_EMAIL_STORAGE_KEY] === 'string'
+              ? merged[USER_EMAIL_STORAGE_KEY].trim() : '';
+            let password = merged && typeof merged[USER_PASSWORD_STORAGE_KEY] === 'string'
+              ? merged[USER_PASSWORD_STORAGE_KEY].trim() : '';
+
+            if (!name) name = fallbackIdentity.name || DEFAULT_USERNAME;
+            if (!email) email = fallbackIdentity.email || DEFAULT_EMAIL;
+            if (!password) password = DEFAULT_PASSWORD;
+
+            resolve({ name, email, password });
+          };
+
+          if (!chrome.storage.local) {
+            finalize();
+            return;
+          }
+
+          chrome.storage.local.get(storageKeys, (localResult) => {
+            if (chrome.runtime && chrome.runtime.lastError) {
+              console.error('Failed to read local user profile:', chrome.runtime.lastError);
+              finalize();
+              return;
+            }
+            finalize(localResult);
+          });
+          return;
           if (chrome.runtime && chrome.runtime.lastError) {
             console.error('读取用户姓名/邮箱/密码失败：', chrome.runtime.lastError);
             resolve({ name: DEFAULT_USERNAME, email: DEFAULT_EMAIL, password: DEFAULT_PASSWORD });
@@ -853,13 +1178,186 @@
   // 批处理模式上下文（由 BATCH_HANDLE 消息注入）
   let _batchCtx = null; // { batchId, urlIndex, url }
   let runningBatchTaskKey = null;
+  let runningManualBloggerBridgeRequestId = null;
+  let lastHandledManualBloggerBridgeRequestId = null;
 
   function setBatchContext(batchId, urlIndex, url) {
     _batchCtx = { batchId, urlIndex, url };
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+      chrome.storage.local.set({
+        batchCtx: {
+          batchId,
+          urlIndex,
+          url,
+          timestamp: Date.now()
+        }
+      }, () => {});
+    }
   }
 
   function getBatchTaskKey(batchId, urlIndex) {
     return `${batchId}:${urlIndex}`;
+  }
+
+  function setLocalStorageValue(key, value) {
+    return new Promise((resolve) => {
+      if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) {
+        resolve();
+        return;
+      }
+      chrome.storage.local.set({ [key]: value }, resolve);
+    });
+  }
+
+  function getLocalStorageValues(keys) {
+    return new Promise((resolve) => {
+      if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) {
+        resolve({});
+        return;
+      }
+      chrome.storage.local.get(keys, resolve);
+    });
+  }
+
+  async function ensureBloggerIframeReadyForManualFlow() {
+    if (window.top !== window) return false;
+    if (hasBloggerCommentIframe()) return true;
+    await triggerBloggerCommentExpansion();
+    const start = Date.now();
+    while (Date.now() - start < 7000) {
+      if (hasBloggerCommentIframe()) return true;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    return false;
+  }
+
+  async function waitForManualBloggerBridgeResponse(requestId, timeoutMs = 25000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const data = await getLocalStorageValues([MANUAL_BLOGGER_BRIDGE_RESPONSE_KEY]);
+      const response = data && data[MANUAL_BLOGGER_BRIDGE_RESPONSE_KEY];
+      if (response && response.requestId === requestId) {
+        return response;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    return null;
+  }
+
+  async function delegateManualBloggerBridgeTask(task) {
+    if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) {
+      return { ok: false, error: 'storage_unavailable' };
+    }
+    const requestId = `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    await setLocalStorageValue(MANUAL_BLOGGER_BRIDGE_RESPONSE_KEY, {
+      requestId: '__pending__',
+      timestamp: Date.now()
+    });
+    await setLocalStorageValue(MANUAL_BLOGGER_BRIDGE_TASK_KEY, {
+      requestId,
+      pageUrl: window.location.href || '',
+      promotionText: task && typeof task.promotionText === 'string' ? task.promotionText : '',
+      autoSubmit: !!(task && task.autoSubmit),
+      timestamp: Date.now()
+    });
+    const response = await waitForManualBloggerBridgeResponse(requestId);
+    if (!response) {
+      return { ok: false, error: 'blogger_iframe_timeout' };
+    }
+    return response;
+  }
+
+  async function writeManualBloggerBridgeResponse(response) {
+    await setLocalStorageValue(MANUAL_BLOGGER_BRIDGE_RESPONSE_KEY, {
+      ...response,
+      timestamp: Date.now()
+    });
+  }
+
+  async function runManualBloggerBridgeTask(task) {
+    if (!isManualBloggerBridgeTaskForCurrentFrame(task) || !task.requestId) return false;
+    if (runningManualBloggerBridgeRequestId === task.requestId || lastHandledManualBloggerBridgeRequestId === task.requestId) {
+      return true;
+    }
+
+    runningManualBloggerBridgeRequestId = task.requestId;
+    lastHandledManualBloggerBridgeRequestId = task.requestId;
+
+    try {
+      const promotionText = String(task.promotionText || '').trim() || await getCachedPromotionCopy() || lastGeneratedPromotionCopy;
+      if (!promotionText) {
+        throw new Error('empty_promotion_text');
+      }
+
+      lastGeneratedPromotionCopy = promotionText;
+
+      const filled = tryFillCommentTextareaWithPromotion(promotionText);
+      if (!filled) {
+        throw new Error('blogger_iframe_comment_fill_failed');
+      }
+
+      const fillResult = await ensureAllCommentFormFieldsFilled(promotionText);
+      if (!fillResult.success) {
+        throw new Error(fillResult.missingFields && fillResult.missingFields.length
+          ? `missing_fields:${fillResult.missingFields.join(',')}`
+          : 'blogger_iframe_form_fill_failed');
+      }
+
+      if (task.autoSubmit) {
+        if (_batchCtx) {
+          const { batchId, urlIndex, url } = _batchCtx;
+          await writePendingResult(batchId, urlIndex, url, 'success', promotionText, null);
+          await persistBatchSubmitContext(batchId, urlIndex, url, 'success', promotionText, null);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        const submitResult = await clickCommentSubmitButton();
+        if (!submitResult.success) {
+          throw new Error(submitResult.error || 'blogger_iframe_submit_failed');
+        }
+        if (_batchCtx) {
+          await reportSuccessToBatch(promotionText);
+        }
+      } else {
+        const submitButton = findCommentSubmitButton();
+        if (submitButton && typeof submitButton.scrollIntoView === 'function') {
+          submitButton.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          submitButton.style.outline = '3px solid #22c55e';
+          submitButton.style.outlineOffset = '2px';
+          setTimeout(() => {
+            try {
+              submitButton.style.outline = '';
+              submitButton.style.outlineOffset = '';
+            } catch (_) {}
+          }, 3000);
+        }
+      }
+
+      await writeManualBloggerBridgeResponse({
+        requestId: task.requestId,
+        ok: true,
+        autoSubmit: !!task.autoSubmit
+      });
+    } catch (error) {
+      clearBatchSubmitContext();
+      await writeManualBloggerBridgeResponse({
+        requestId: task.requestId,
+        ok: false,
+        error: error && error.message ? error.message : String(error)
+      });
+    } finally {
+      runningManualBloggerBridgeRequestId = null;
+    }
+
+    return true;
+  }
+
+  async function restoreManualBloggerBridgeTask() {
+    if (!isBloggerCommentFrame()) return;
+    const data = await getLocalStorageValues([MANUAL_BLOGGER_BRIDGE_TASK_KEY]);
+    const task = data && data[MANUAL_BLOGGER_BRIDGE_TASK_KEY];
+    if (!task || !task.requestId) return;
+    if (Date.now() - Number(task.timestamp || 0) > 60 * 1000) return;
+    await runManualBloggerBridgeTask(task);
   }
 
   async function persistBatchSubmitContext(batchId, urlIndex, url, result, aiContent, errorMessage) {
@@ -913,13 +1411,71 @@
     console.log('[AutoComment] restoreBatchContext 开始');
     if (typeof chrome === 'undefined' || !chrome.storage) return;
     const data = await new Promise((resolve) => chrome.storage.local.get(['batchSubmitCtx', 'batchCtx'], resolve));
-    if (data.batchCtx) {
-      chrome.storage.local.remove('batchCtx', () => {});
-    }
     console.log('[AutoComment] restoreBatchContext batchSubmitCtx:', data.batchSubmitCtx);
     if (data.batchSubmitCtx) {
       await confirmRestoredBatchSubmit(data.batchSubmitCtx);
     }
+    if (
+      data.batchCtx &&
+      isBloggerCommentFrame() &&
+      data.batchCtx.batchId &&
+      data.batchCtx.urlIndex !== undefined &&
+      Date.now() - Number(data.batchCtx.timestamp || 0) < 10 * 60 * 1000
+    ) {
+      _batchCtx = {
+        batchId: data.batchCtx.batchId,
+        urlIndex: data.batchCtx.urlIndex,
+        url: data.batchCtx.url || ''
+      };
+      chrome.storage.local.remove('batchCtx', () => {});
+      console.log('[AutoComment] Blogger iframe 恢复 batchCtx，准备继续批量任务:', _batchCtx);
+      setTimeout(() => {
+        const taskKey = getBatchTaskKey(_batchCtx.batchId, _batchCtx.urlIndex);
+        if (runningBatchTaskKey === taskKey) return;
+        handleBatchTask(_batchCtx.batchId, _batchCtx.urlIndex, _batchCtx.url).catch((error) => {
+          console.error('[AutoComment] Blogger iframe 恢复批量任务失败:', error);
+        });
+      }, 800);
+    }
+  }
+
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName !== 'local') return;
+      if (!isBloggerCommentFrame()) return;
+
+      if (changes[MANUAL_BLOGGER_BRIDGE_TASK_KEY]) {
+        const nextTask = changes[MANUAL_BLOGGER_BRIDGE_TASK_KEY].newValue;
+        if (nextTask && nextTask.requestId) {
+          runManualBloggerBridgeTask(nextTask).catch((error) => {
+            console.error('[AutoComment] Blogger iframe 手动桥接任务执行失败:', error);
+          });
+        }
+      }
+
+      if (changes.batchCtx) {
+        const nextBatchCtx = changes.batchCtx.newValue;
+        if (
+          nextBatchCtx &&
+          nextBatchCtx.batchId &&
+          nextBatchCtx.urlIndex !== undefined &&
+          Date.now() - Number(nextBatchCtx.timestamp || 0) < 10 * 60 * 1000
+        ) {
+          _batchCtx = {
+            batchId: nextBatchCtx.batchId,
+            urlIndex: nextBatchCtx.urlIndex,
+            url: nextBatchCtx.url || ''
+          };
+          console.log('[AutoComment] Blogger iframe 监听到 batchCtx 变更，准备继续批量任务:', _batchCtx);
+          const taskKey = getBatchTaskKey(_batchCtx.batchId, _batchCtx.urlIndex);
+          if (runningBatchTaskKey !== taskKey) {
+            handleBatchTask(_batchCtx.batchId, _batchCtx.urlIndex, _batchCtx.url).catch((error) => {
+              console.error('[AutoComment] Blogger iframe 批量任务接力失败:', error);
+            });
+          }
+        }
+      }
+    });
   }
 
   // 批处理模式专用：直接上报成功到 background
@@ -980,7 +1536,11 @@
 
         const manualCheck = detectManualRequiredChallenge(form);
         if (manualCheck.found) {
-          await reportManualRequiredAndClose(batchId, urlIndex, url, null);
+          if (manualCheck.message === CLOUDFLARE_CHALLENGE_MESSAGE) {
+            await reportSkippedAndClose(batchId, urlIndex, url, null, CLOUDFLARE_CHALLENGE_MESSAGE);
+          } else {
+            await reportManualRequiredAndClose(batchId, urlIndex, url, null);
+          }
           return;
         }
 
@@ -1006,7 +1566,11 @@
 
       const manualCheckBeforeSubmit = detectManualRequiredChallenge();
       if (manualCheckBeforeSubmit.found) {
-        await reportManualRequiredAndClose(batchId, urlIndex, url, promotionText);
+        if (manualCheckBeforeSubmit.message === CLOUDFLARE_CHALLENGE_MESSAGE) {
+          await reportSkippedAndClose(batchId, urlIndex, url, promotionText, CLOUDFLARE_CHALLENGE_MESSAGE);
+        } else {
+          await reportManualRequiredAndClose(batchId, urlIndex, url, promotionText);
+        }
         return;
       }
 
@@ -1063,12 +1627,127 @@
            el.disabled !== true;
   }
 
+  async function waitForCommentSurfaceReady(timeoutMs = 6000) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (findLikelyCommentTextarea({ allowGenericFallback: false })) return true;
+      if (hasBloggerCommentIframe()) return true;
+      if (findCommentForm()) return true;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+    return false;
+    /* const genericTriggers = findCommentTriggerElements();
+    for (const triggerEl of genericTriggers) {
+      console.log('[AutoComment] 尝试通用评论入口:', (triggerEl.textContent || '').trim());
+      const ready = await clickCommentTriggerAndWait(triggerEl);
+      if (ready) {
+        console.log('[AutoComment] 通用评论入口触发成功');
+        return true;
+      }
+    }
+
+    */
+    return false;
+  }
+
+  function getCommentTriggerKeywords() {
+    return [
+      'add comment',
+      'leave a comment',
+      'leave comment',
+      'write a comment',
+      'post a comment',
+      'comment',
+      'reply',
+      'respond',
+      'join the discussion',
+      '发表评论',
+      '评论',
+      '留言',
+      '回复'
+    ];
+  }
+
+  function findCommentTriggerElements() {
+    const keywords = getCommentTriggerKeywords();
+    const skipKeywords = ['share', 'facebook', 'twitter', 'email', 'print', 'pinterest', 'linkedin', 'copy link'];
+    const selectors = 'a, button, [role="button"], [onclick], .comment-link, .comments-link, .comment-reply-link, .reply-link';
+    return Array.from(document.querySelectorAll(selectors)).filter((el) => {
+      if (isInsideAutoCommentUi(el)) return false;
+      if (!isClickable(el)) return false;
+      const text = String(el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      const href = String(el.getAttribute('href') || '').toLowerCase();
+      if (!text && !href) return false;
+      if (skipKeywords.some((keyword) => text.includes(keyword) || href.includes(keyword))) return false;
+      if (
+        href.includes('#respond') ||
+        href.includes('#comment-form') ||
+        href.includes('comment.g') ||
+        href.includes('/comment/fullpage/post/')
+      ) return true;
+      return keywords.some((keyword) => text.includes(keyword));
+    });
+  }
+
+  async function clickCommentTriggerAndWait(element) {
+    try {
+      element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } catch (_) {}
+
+    try {
+      element.click();
+    } catch (_) {
+      try {
+        element.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+      } catch (_) {}
+    }
+
+    const start = Date.now();
+    while (Date.now() - start < 6000) {
+      if (findLikelyCommentTextarea({ allowGenericFallback: false })) return true;
+      if (hasBloggerCommentIframe()) return true;
+      if (findCommentForm()) return true;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+    return false;
+  }
+
+  async function triggerBloggerCommentExpansion() {
+    if (isBloggerCommentFrame()) return true;
+    if (hasBloggerCommentIframe()) return true;
+
+    const candidates = findCommentTriggerElements().filter((el) => {
+      const text = String(el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      const href = String(el.getAttribute('href') || '').toLowerCase();
+      return (
+        text.includes('add comment') ||
+        text.includes('post a comment') ||
+        text.includes('reply') ||
+        href.includes('comment.g') ||
+        href.includes('/comment/fullpage/post/')
+      );
+    });
+
+    for (const candidate of candidates) {
+      console.log('[AutoComment] 尝试点击 Blogger 评论入口:', (candidate.textContent || '').trim());
+      const ready = await clickCommentTriggerAndWait(candidate);
+      if (ready) return true;
+    }
+
+    return false;
+  }
+
   // ====== 触发评论表单展开 ======
   /**
    * 查找并点击"回复"链接来展开评论表单（WordPress 等常见用法）
    */
   async function triggerCommentFormExpansion() {
     console.log('[AutoComment] 开始尝试展开评论表单...');
+
+    if (await triggerBloggerCommentExpansion()) {
+      console.log('[AutoComment] Blogger 评论入口已触发');
+      return true;
+    }
 
     const replyLinkSelectors = [
       '.comment-reply-link',
@@ -1235,10 +1914,13 @@
     console.log('[AutoComment] initOnPageReady 开始');
     // 只恢复提交后的补确认上下文；正式批处理执行只由 BATCH_HANDLE 触发。
     await restoreBatchContext();
+    await restoreManualBloggerBridgeTask();
 
     fillInputs();
     setupFormSubmitListener();
-    ensureOutlinkFloatingButton();
+    if (window.top === window) {
+      ensureOutlinkFloatingButton();
+    }
 
     getAutoOpenQwenPanelSetting().then((shouldOpen) => {
       if (shouldOpen) {
@@ -1391,10 +2073,29 @@
     );
   }
 
+  function isInsideAutoCommentUi(node) {
+    if (!node || typeof node.closest !== 'function') return false;
+    return !!node.closest(
+      '#auto-register-qwen-panel, #auto-comment-export-outlinks-btn, #auto-register-qwen-entry'
+    );
+  }
+
   function findLikelyCommentTextarea(options) {
     const allowGenericFallback = options && options.allowGenericFallback;
-    const allTextareas = Array.from(document.querySelectorAll('textarea'));
+    const allTextareas = Array.from(document.querySelectorAll('textarea'))
+      .filter((ta) => !isInsideAutoCommentUi(ta));
     if (allTextareas.length === 0) return null;
+
+    if (isBloggerCommentFrame()) {
+      const bloggerTextarea = allTextareas.find((ta) => {
+        const visible = !!(ta.offsetWidth || ta.offsetHeight || ta.getClientRects().length);
+        const cls = String(ta.className || '').toLowerCase();
+        return visible && !cls.includes('g-recaptcha-response');
+      });
+      if (bloggerTextarea) {
+        return bloggerTextarea;
+      }
+    }
 
     const commentTextareas = [];
     const commentForms = new Set();
@@ -1448,7 +2149,7 @@
     for (const selector of standardSelectors) {
       try {
         const ta = document.querySelector(selector);
-        if (ta && !commentTextareas.includes(ta)) {
+        if (ta && !isInsideAutoCommentUi(ta) && !commentTextareas.includes(ta)) {
           commentTextareas.push(ta);
           const form = ta.form || (ta.closest && ta.closest('form'));
           if (form) {
@@ -1831,6 +2532,93 @@
     return resolveCommentFormAndSubmitButton().button;
   }
 
+  function getButtonActionText(element) {
+    if (!element) return '';
+    return [
+      element.textContent || '',
+      element.value || '',
+      element.getAttribute && element.getAttribute('aria-label') || '',
+      element.getAttribute && element.getAttribute('title') || '',
+      element.id || '',
+      element.className || '',
+      element.getAttribute && element.getAttribute('name') || ''
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+  }
+
+  function findBloggerIframeSubmitButton() {
+    if (!isBloggerCommentFrame()) return null;
+
+    const textarea = findLikelyCommentTextarea({ allowGenericFallback: true });
+    const candidates = Array.from(document.querySelectorAll(
+      '[role="button"], button, input[type="submit"], input[type="button"], input[type="image"], a'
+    )).filter((el) => {
+      if (!el) return false;
+      if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return false;
+      return !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+    });
+
+    if (!candidates.length) return null;
+
+    const actionHints = [
+      'publish', 'post', 'submit', 'send', 'comment', 'reply', 'respond',
+      'publicar', 'publier', 'pubblica', 'veroffentlichen', 'veröffentlichen',
+      'enviar', 'chapisha', '发表评论', '發表評論', '发布', '發佈', '提交', '送出'
+    ];
+    const negativeHints = [
+      'switch', 'profile', 'choose', 'account', 'cancel', 'close', 'preview',
+      'badilisha', 'chagua wasifu'
+    ];
+
+    let best = null;
+    let bestScore = -1;
+
+    candidates.forEach((el) => {
+      const actionText = getButtonActionText(el);
+      const role = String(el.getAttribute && el.getAttribute('role') || '').toLowerCase();
+      const tag = String(el.tagName || '').toLowerCase();
+      let score = 0;
+
+      if (role === 'button') score += 80;
+      if (tag === 'button') score += 60;
+      if (tag === 'input') score += 45;
+      if (actionHints.some((hint) => actionText.includes(hint))) score += 90;
+      if (negativeHints.some((hint) => actionText.includes(hint))) score -= 120;
+
+      if (textarea && textarea.compareDocumentPosition) {
+        const relation = textarea.compareDocumentPosition(el);
+        if (relation & Node.DOCUMENT_POSITION_FOLLOWING) score += 30;
+      }
+
+      const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      const taRect = textarea && textarea.getBoundingClientRect ? textarea.getBoundingClientRect() : null;
+      if (rect && taRect && rect.top >= taRect.top - 40) {
+        score += 20;
+      }
+
+      if (score > bestScore) {
+        best = el;
+        bestScore = score;
+      }
+    });
+
+    if (best && bestScore >= 70) {
+      console.log('[AutoComment] Blogger iframe: 语义识别到发布控件', {
+        actionText: getButtonActionText(best),
+        score: bestScore,
+        tagName: best.tagName,
+        role: best.getAttribute && best.getAttribute('role')
+      });
+      return best;
+    }
+
+    return null;
+  }
+
   /**
    * 查找 wpDiscuz 可编辑 div 评论框
    */
@@ -1919,6 +2707,11 @@
     }
 
     // ── 方案C：在评论区域附近找 form ─────────────────────────
+    if (isBloggerCommentFrame() && textarea) {
+      console.log('[AutoComment] Blogger iframe: 使用 document.body 作为评论容器');
+      return document.body;
+    }
+
     const areaSelectors = [
       '#comments', '#respond', '.comment-respond',
       '#comments-section', '.comments-area', '.comment-section'
@@ -2133,6 +2926,26 @@
 
   // 查找独立的提交按钮（不在表单内但在评论区域附近）
   function findStandaloneSubmitButton() {
+    if (isBloggerCommentFrame()) {
+      const bloggerSemanticSubmit = findBloggerIframeSubmitButton();
+      if (bloggerSemanticSubmit) {
+        console.log('[AutoComment] Blogger iframe: 通过语义识别找到发布控件');
+        return bloggerSemanticSubmit;
+      }
+    }
+
+    if (isBloggerCommentFrame()) {
+      const bloggerPublish = Array.from(document.querySelectorAll('div, span, a, button')).find((el) => {
+        const text = String(el.textContent || '').replace(/\s+/g, '').trim().toLowerCase();
+        const visible = !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+        return visible && (text === '發布' || text === '发布' || text === 'publish' || text === 'post');
+      });
+      if (bloggerPublish) {
+        console.log('[AutoComment] Blogger iframe: 找到发布控件');
+        return bloggerPublish;
+      }
+    }
+
     const submitKeywords = [
       'submit', 'post', 'comment', 'publish', 'respond', 'reply',
       '提交', '评论', '发送', 'publicar', 'responder', 'enviar',
@@ -2293,7 +3106,7 @@
     console.log('[AutoComment] 当前URL:', window.location.href);
 
     // 列出页面上所有按钮供调试
-    const allButtons = document.querySelectorAll('button, input[type="submit"], input[type="button"], a[class*="submit"], input[type="image"]');
+    const allButtons = document.querySelectorAll('button, [role="button"], input[type="submit"], input[type="button"], a[class*="submit"], input[type="image"]');
     console.log('[AutoComment] 页面中所有按钮/链接:', Array.from(allButtons).map(b => ({
       tagName: b.tagName,
       type: b.type,
@@ -2836,6 +3649,14 @@
 
     // 方法C：在评论区域附近找 form
     if (!form) {
+      if (isBloggerCommentFrame()) {
+        const bloggerTextarea = findLikelyCommentTextarea({ allowGenericFallback: true });
+        if (bloggerTextarea) {
+          form = document.body;
+          console.log('[AutoComment] Blogger iframe: 使用 document.body 作为评论容器');
+        }
+      }
+
       const areaSelectors = [
         '#comments', '#respond', '.comment-respond',
         '#comments-section', '.comments-area', '.comment-section'
@@ -2993,14 +3814,31 @@
     // ── 步骤7：填入所有字段 ─────────────────────────────────
     console.log('[AutoComment] 开始填入字段...');
 
+    const visibleNameInput = findBestCommentFormInput(form, 'name');
+    const visibleEmailInput = findBestCommentFormInput(form, 'email');
+    const visibleWebsiteInput = findBestCommentFormInput(form, 'website');
+
+    if (visibleNameInput) {
+      nameInput = visibleNameInput;
+      console.log('[AutoComment] 使用可见字段重选 nameInput:', { name: nameInput.name, id: nameInput.id, type: nameInput.type, context: getInputContextText(nameInput, form) });
+    }
+    if (visibleEmailInput) {
+      emailInput = visibleEmailInput;
+      console.log('[AutoComment] 使用可见字段重选 emailInput:', { name: emailInput.name, id: emailInput.id, type: emailInput.type, context: getInputContextText(emailInput, form) });
+    }
+    if (visibleWebsiteInput) {
+      websiteInput = visibleWebsiteInput;
+      console.log('[AutoComment] 使用可见字段重选 websiteInput:', { name: websiteInput.name, id: websiteInput.id, type: websiteInput.type, context: getInputContextText(websiteInput, form) });
+    }
+
     if (nameInput) {
-      setValueRobust(nameInput, USERNAME);
+      await fillInputWithVerification(nameInput, USERNAME, 'name');
     }
     if (emailInput) {
-      setValueRobust(emailInput, EMAIL);
+      await fillInputWithVerification(emailInput, EMAIL, 'email');
     }
     if (websiteInput && WEBSITE) {
-      setValue(websiteInput, WEBSITE);
+      await fillInputWithVerification(websiteInput, WEBSITE, 'website');
     }
     if (commentText && commentTextarea) {
       // 检测是否是 wpDiscuz 编辑器
@@ -3031,6 +3869,9 @@
     if (nameInput) {
       const nv = (nameInput.value || '').trim();
       validationLog.name = { filled: nv.length > 0, value: nv.substring(0, 20) };
+      if (!nv) {
+        missingFields.push('name');
+      }
     } else {
       validationLog.name = { found: false, optional: true };
     }
@@ -3039,6 +3880,9 @@
     if (emailInput) {
       const ev = (emailInput.value || '').trim();
       validationLog.email = { filled: ev.length > 0, value: ev.substring(0, 20) };
+      if (!ev) {
+        missingFields.push('email');
+      }
     } else {
       validationLog.email = { found: false, optional: true };
     }
@@ -3058,23 +3902,6 @@
   // 收集当前页面内容 + 调用后端生成推广文案
   async function generatePromotionCopyWithQwen() {
     const QWEN_SKILL_TEMPLATE = await getQwenSkillTemplate();
-
-    // 检查用户ID是否配置
-    const userId = await getUserId();
-    if (!userId) {
-      throw new Error(
-        '尚未配置用户 ID，请在扩展选项页面填写由管理员分配的用户 ID。'
-      );
-    }
-
-    // 扣减积分（在后端一并完成，此处仅做友好提示）
-    const currentPoints = await getPointsBalance();
-    if (currentPoints < POINTS_COST_PER_GENERATION) {
-      throw new Error(
-        `积分不足！当前积分: ${currentPoints}，生成一次需要 ${POINTS_COST_PER_GENERATION} 积分。请联系管理员充值。`
-      );
-    }
-
     const websiteUrl = window.location.href || '';
     const title = document.title || '';
     const descriptionMeta =
@@ -3092,31 +3919,22 @@
       }
     }
 
-    const response = await fetch(`${QWEN_API_BASE}/generate-copy`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        userId,
-        websiteUrl,
-        title,
-        description,
-        bodyText,
-        skillTemplate: QWEN_SKILL_TEMPLATE
-      })
+    const userPrompt = [
+      '下面是当前网站的内容，请根据给定要求生成一段自然、简洁、适合发布在评论区的推广文案：',
+      '',
+      `【页面标题】${title || '(无标题)'}`,
+      `【页面 URL】${websiteUrl || '(无 URL)'}`,
+      description ? `【页面描述】${description}` : '',
+      '【页面正文摘录】',
+      bodyText || '(页面正文为空或无法读取)'
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const aiText = await requestAiGeneration({
+      skillTemplate: QWEN_SKILL_TEMPLATE,
+      userPrompt
     });
-
-    const data = await response.json();
-
-    if (!response.ok || !data.success) {
-      const msg = data && data.error
-        ? `生成失败: ${data.error}`
-        : '后端返回异常，请稍后重试。';
-      throw new Error(msg);
-    }
-
-    const aiText = Object.prototype.hasOwnProperty.call(data, 'text')
-      ? String(data.text || '')
-      : '未能从响应中解析出文案内容。';
 
     console.log('AI 生成的网站推广文案：\n', aiText);
     return aiText;
@@ -3311,7 +4129,7 @@
         if (!text) {
           lastGeneratedPromotionCopy = '';
           textarea.value = '';
-          setStatus('当前页面命中黑名单，已跳过生成并退回积分。', '#f59e0b');
+          setStatus('当前页面命中黑名单，已跳过生成。', '#f59e0b');
           setCopyEnabled(false);
           setGenerateLoading(false);
           return;
@@ -3355,6 +4173,33 @@
         console.log('[AutoComment] shouldAutoSubmit =', shouldAutoSubmit);
 
         console.log('[AutoComment] >>>[7] shouldAutoSubmit 检查完成，开始判断...');
+        const bloggerIframeReady = await ensureBloggerIframeReadyForManualFlow();
+        if (bloggerIframeReady) {
+          console.log('[AutoComment] >>>[7a] 检测到 Blogger iframe，转交 iframe 内脚本继续处理...');
+          setStatus(
+            shouldAutoSubmit ? '检测到 Blogger 评论 iframe，正在自动提交…' : '检测到 Blogger 评论 iframe，正在填充评论框…',
+            '#9ca3af'
+          );
+          const bridgeResult = await delegateManualBloggerBridgeTask({
+            promotionText: text,
+            autoSubmit: shouldAutoSubmit
+          });
+
+          if (bridgeResult && bridgeResult.ok) {
+            setStatus(
+              shouldAutoSubmit ? 'Blogger 评论已自动提交！' : 'Blogger 评论框已填充完成，可直接发布。',
+              '#22c55e'
+            );
+            setGenerateLoading(false);
+            return;
+          }
+
+          const bridgeError = bridgeResult && bridgeResult.error ? bridgeResult.error : 'blogger_iframe_bridge_failed';
+          setStatus('Blogger 评论处理失败：' + bridgeError + '，请手动检查', '#f97373');
+          setGenerateLoading(false);
+          return;
+        }
+
         if (shouldAutoSubmit) {
           console.log('[AutoComment] >>>[8] shouldAutoSubmit 为 true，准备自动提交...');
           setStatus('正在自动提交评论，请稍候…', '#9ca3af');
@@ -3448,41 +4293,96 @@
       }
     });
 
-    // ====== 外链分析功能 ======
+    // ====== 外链分析 / SEMrush 反链提取 ======
+    const PREPARED_BATCH_IMPORT_KEY = 'prepared_batch_import';
+
+    function normalizeHostname(value) {
+      return String(value || '').trim().replace(/^www\./i, '').toLowerCase();
+    }
+
+    function parseHttpUrl(value) {
+      try {
+        const url = new URL(String(value || '').trim());
+        if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+          return null;
+        }
+        return url;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function isSemrushHost(hostname) {
+      const host = normalizeHostname(hostname);
+      return host === 'semrush.com' || host.endsWith('.semrush.com');
+    }
+
+    function isSemrushInternalAnalyticsUrl(urlLike) {
+      const parsed = urlLike instanceof URL ? urlLike : parseHttpUrl(urlLike);
+      if (!parsed) return false;
+
+      const host = normalizeHostname(parsed.hostname);
+      const currentHost = normalizeHostname(window.location.hostname);
+      const path = String(parsed.pathname || '').toLowerCase();
+      const href = String(parsed.href || '').toLowerCase();
+
+      if (isSemrushHost(host)) return true;
+      if (host === currentHost && path.startsWith('/analytics/backlinks/')) return true;
+      if (host === currentHost && path.startsWith('/analytics/')) return true;
+      if (href.includes('/analytics/backlinks/overview/')) return true;
+
+      return false;
+    }
+
+    function isSameOrSubdomain(hostname, targetDomain) {
+      const host = normalizeHostname(hostname);
+      const target = normalizeHostname(targetDomain);
+      if (!host || !target) return false;
+      return host === target || host.endsWith(`.${target}`);
+    }
+
+    function isSemrushBacklinksPage() {
+      const href = String(window.location.href || '').toLowerCase();
+      if (href.includes('/analytics/backlinks/backlinks') || href.includes('searchtype=domain') || href.includes('backlink')) {
+        return true;
+      }
+
+      const bodyText = String(document.body?.innerText || '').slice(0, 4000).toLowerCase();
+      return (
+        bodyText.includes('反向链接') ||
+        bodyText.includes('backlinks') ||
+        (bodyText.includes('源页面标题和 url') && bodyText.includes('锚链接和目标 url'))
+      );
+    }
+
     function analyzeOutlinks() {
       const links = Array.from(document.querySelectorAll('a[href]'));
 
       const outlinks = links
         .map(link => {
           const href = link.href;
-          try {
-            const url = new URL(href);
-            if (url.protocol === 'mailto:' ||
-                url.protocol === 'tel:' ||
-                url.protocol === 'javascript:' ||
-                href.startsWith('#')) {
-              return null;
-            }
-            // 过滤协议和同站链接
-            const currentHost = window.location.hostname;
-            const currentDomain = currentHost.replace(/^www\./, '');
-            const linkDomain = url.hostname.replace(/^www\./, '');
-            if (linkDomain === currentDomain) {
-              return null;
-            }
-            const rel = (link.rel || '').toLowerCase();
-            const isNofollow = rel.includes('nofollow');
-
-            return {
-              url: href,
-              text: link.textContent?.trim() || link.innerText?.trim() || '',
-              host: url.hostname,
-              isNofollow,
-              isDofollow: !isNofollow
-            };
-          } catch (e) {
+          const url = parseHttpUrl(href);
+          if (!url) {
             return null;
           }
+
+          const currentHost = window.location.hostname;
+          const currentDomain = currentHost.replace(/^www\./, '');
+          const linkDomain = url.hostname.replace(/^www\./, '');
+          if (linkDomain === currentDomain) {
+            return null;
+          }
+
+          const rel = (link.rel || '').toLowerCase();
+          const isNofollow = rel.includes('nofollow');
+
+          return {
+            url: href,
+            text: link.textContent?.trim() || link.innerText?.trim() || '',
+            host: url.hostname,
+            isNofollow,
+            isDofollow: !isNofollow
+          };
         })
         .filter(Boolean);
 
@@ -3492,6 +4392,472 @@
         seen.add(link.url);
         return true;
       });
+    }
+
+    function getSemrushTargetDomain() {
+      const inputSelectors = [
+        'input[type="search"]',
+        'input[aria-label*="搜索"]',
+        'input[aria-label*="Search"]',
+        'input[placeholder*="domain"]',
+        'input[placeholder*="域名"]'
+      ];
+
+      for (const selector of inputSelectors) {
+        const input = document.querySelector(selector);
+        const value = String(input?.value || '').trim();
+        if (value && !value.includes('/') && value.includes('.')) {
+          return value.replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+        }
+      }
+
+      const headingText = String(document.querySelector('h1')?.textContent || '').trim();
+      const match = headingText.match(/([a-z0-9.-]+\.[a-z]{2,})(?!.*[a-z0-9.-]+\.[a-z]{2,})/i);
+      return match ? match[1] : '';
+    }
+
+    function getSemrushRowCandidates() {
+      const root = document.querySelector('main') || document.querySelector('[role="main"]') || document.body;
+      const selector = ['[role="row"]', 'tr', '[data-ui-name*="Table.Row"]', '[data-testid*="row"]'].join(',');
+      const nodes = Array.from(root.querySelectorAll(selector));
+      const unique = [];
+      const seen = new Set();
+
+      nodes.forEach((node) => {
+        if (!node || seen.has(node)) return;
+        seen.add(node);
+        const text = String(node.innerText || '').replace(/\s+/g, ' ').trim();
+        if (text.length < 20) return;
+        if (!node.querySelector('a[href^="http"]')) return;
+        unique.push(node);
+      });
+
+      return unique;
+    }
+
+    function extractSemrushBacklinkRows() {
+      const targetDomain = getSemrushTargetDomain();
+      const rows = [];
+      const seenSourceUrls = new Set();
+
+      getSemrushRowCandidates().forEach((rowEl) => {
+        const rowText = String(rowEl.innerText || '').replace(/\s+/g, ' ').trim();
+        const looksLikeDataRow =
+          !!rowEl.querySelector('input[type="checkbox"]') ||
+          /\d{4}[./-]\d{1,2}[./-]\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日|天前|days? ago|hours? ago/i.test(rowText);
+        if (!looksLikeDataRow) {
+          return;
+        }
+
+        const anchors = Array.from(rowEl.querySelectorAll('a[href]')).filter((anchor) => {
+          const parsed = parseHttpUrl(anchor.href);
+          return parsed && !isSemrushInternalAnalyticsUrl(parsed);
+        });
+        if (anchors.length === 0) {
+          return;
+        }
+
+        const sourceAnchor = anchors[0];
+        const sourceUrl = sourceAnchor.href;
+        if (!sourceUrl || seenSourceUrls.has(sourceUrl)) {
+          return;
+        }
+
+        const sourceParsed = parseHttpUrl(sourceUrl);
+        if (!sourceParsed) {
+          return;
+        }
+
+        if (isSameOrSubdomain(sourceParsed.hostname, targetDomain)) {
+          return;
+        }
+
+        seenSourceUrls.add(sourceUrl);
+        rows.push({
+          sourceUrl,
+          sourceDomain: sourceParsed.hostname,
+          sourceTitle: String(sourceAnchor.textContent || '').trim(),
+          targetDomain,
+          rowText
+        });
+      });
+
+      return rows;
+    }
+
+    function scoreSemrushCommentCandidate(row) {
+      const parsed = parseHttpUrl(row?.sourceUrl || '');
+      if (!parsed) {
+        return { score: -999, isCandidate: false, type: 'site', priority: 'discard', reasons: ['URL 无效'] };
+      }
+
+      const host = normalizeHostname(parsed.hostname);
+      const path = decodeURIComponent(String(parsed.pathname || '').toLowerCase());
+      const title = String(row?.sourceTitle || '').toLowerCase();
+      const rowText = String(row?.rowText || '').toLowerCase();
+      const combined = `${host} ${path} ${title} ${rowText}`;
+      const reasons = [];
+      let score = 0;
+      const isRootPath = !path || path === '/';
+      const articlePathSignal = /(\/blog\/|\/post\/|\/article\/|\/news\/|\/story\/|\/entry\/|\/\d{4}\/\d{2}\/|\/\d{4}\/\d{1,2}\/\d{1,2}\/|\.html?$)/.test(path);
+      const blogCommentSignal = /(leave a reply|leave a comment|post comment|submit comment|your email address will not be published|replytocom=|comment-page-\d+|#comment|#respond|发表评论|评论|留言|回复)/.test(combined);
+      const nofollowSignal = /\bnofollow\b/.test(combined);
+      const blogHostSignal = /(^blog\.|\.blog\.|blogspot\.com$|wordpress\.com$|typepad\.com$|substack\.com$)/.test(host);
+      const forumSignal = /(forum|thread|topic|discussion|community|board)/.test(combined);
+
+      const addScore = (delta, reason) => {
+        score += delta;
+        reasons.push(reason);
+      };
+
+      if (/(blogspot\.com|wordpress\.com|typepad\.com|livejournal\.com|weebly\.com|tumblr\.com|substack\.com)$/.test(host)) {
+        addScore(28, '博客平台');
+      }
+      if (blogHostSignal) {
+        addScore(12, '博客域名');
+      }
+      if (articlePathSignal) {
+        addScore(14, '文章页结构');
+      }
+      if (blogCommentSignal) {
+        addScore(30, '评论足迹');
+      }
+      if (nofollowSignal) {
+        addScore(8, 'nofollow 足迹');
+      }
+      if (forumSignal) {
+        addScore(-10, '论坛页，非 blog comment 优先');
+      }
+      if (/(wiki|wikipedia|fandom)/.test(combined)) {
+        addScore(-60, 'wiki 类页面');
+      }
+      if (/(youtube\.com|youtu\.be|facebook\.com|twitter\.com|x\.com|instagram\.com|linkedin\.com|pinterest\.com|github\.com|gitlab\.com|amazon\.|imdb\.com|quora\.com)/.test(host)) {
+        addScore(-45, '非目标平台');
+      }
+      if (/\.(jpg|jpeg|png|gif|svg|pdf|zip|rar|docx?|xlsx?)($|\?)/.test(path)) {
+        addScore(-50, '资源文件');
+      }
+      if (/(\/tag\/|\/tags\/|\/category\/|\/categories\/|\/author\/|\/search\/|\/login|\/signup|\/register|\/privacy|\/terms|\/account|\/wp-admin|\/about|\/contact|\/advertise|\/sponsor|\/feed\/?$|\/page\/\d+\/?$)/.test(path)) {
+        addScore(-18, '非文章/评论页');
+      }
+      if (isRootPath && !articlePathSignal && !blogCommentSignal) {
+        addScore(-35, '首页/站点页');
+      }
+
+      const type = blogCommentSignal || articlePathSignal || blogHostSignal
+        ? 'blog'
+        : /(forum|thread|topic|discussion|board|community)/.test(combined)
+        ? 'forum'
+        : 'site';
+      const isCandidate = score >= 22 && (type === 'blog' || blogCommentSignal);
+      const priority = score >= 45 ? 'high' : score >= 30 ? 'medium' : score >= 18 ? 'low' : 'discard';
+
+      return { score, isCandidate, type, priority, reasons };
+    }
+
+    function buildSemrushCommentCandidatePayload() {
+      const extractedRows = extractSemrushBacklinkRows();
+      const items = [];
+      let filteredOutCount = 0;
+
+      extractedRows.forEach((row) => {
+        const score = scoreSemrushCommentCandidate(row);
+        if (!score.isCandidate) {
+          filteredOutCount++;
+          return;
+        }
+
+        const targetDomain = String(row.targetDomain || '').trim();
+        items.push({
+          url: row.sourceUrl,
+          sourceDomain: row.sourceDomain,
+          targetDomain,
+          type: score.type,
+          score: score.score,
+          priority: score.priority,
+          reasonText: score.reasons.join(' / '),
+          sourceTitle: row.sourceTitle,
+          originalRow: ['', row.sourceUrl, row.sourceDomain, targetDomain, score.type, '']
+        });
+      });
+
+      items.sort((a, b) => b.score - a.score || a.url.localeCompare(b.url));
+
+      return {
+        source: 'semrush_backlinks',
+        createdAt: Date.now(),
+        targetDomain: getSemrushTargetDomain(),
+        totalRows: extractedRows.length,
+        filteredOutCount,
+        items,
+        fileName: `semrush-comment-candidates-${getSemrushTargetDomain() || 'export'}.csv`
+      };
+    }
+
+    function csvEscape(value) {
+      const str = String(value == null ? '' : value);
+      if (str.includes('"') || str.includes(',') || str.includes('\n')) {
+        return `"${str.replace(/"/g, '""')}"`;
+      }
+      return str;
+    }
+
+    function buildSemrushCandidateCsv(payload) {
+      const header = ['页面AS', '原URL', 'URL对应域名', '目标域名', '类型', '外部链接数量', '自动评论运行结果'];
+      const lines = payload.items.map((item) => [
+        '',
+        item.url,
+        item.sourceDomain,
+        item.targetDomain || '',
+        item.type || 'blog',
+        '',
+        ''
+      ].map(csvEscape).join(','));
+      return ['\uFEFF' + header.map(csvEscape).join(','), ...lines].join('\n');
+    }
+
+    function downloadCsv(filename, content) {
+      const blob = new Blob([content], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    }
+
+    async function openSemrushBatch(payload, autoStart) {
+      await new Promise((resolve, reject) => {
+        chrome.storage.local.set({ [PREPARED_BATCH_IMPORT_KEY]: payload }, () => {
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
+            return;
+          }
+          resolve();
+        });
+      });
+
+      await new Promise((resolve, reject) => {
+        chrome.runtime.sendMessage({ type: 'OPEN_BATCH_PAGE', autoStart: !!autoStart }, (response) => {
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
+            return;
+          }
+          if (!response?.ok) {
+            reject(new Error(response?.error || '打开批量页失败'));
+            return;
+          }
+          resolve(response);
+        });
+      });
+    }
+
+    function showSemrushBacklinksPanel() {
+      const existing = document.getElementById('auto-comment-semrush-panel');
+      if (existing) existing.remove();
+
+      const payload = buildSemrushCommentCandidatePayload();
+
+      const panel = document.createElement('div');
+      panel.id = 'auto-comment-semrush-panel';
+      panel.style.position = 'fixed';
+      panel.style.left = '50%';
+      panel.style.top = '50%';
+      panel.style.transform = 'translate(-50%, -50%)';
+      panel.style.width = '760px';
+      panel.style.maxWidth = '92vw';
+      panel.style.maxHeight = '84vh';
+      panel.style.zIndex = '2147483647';
+      panel.style.background = 'rgba(15,23,42,0.98)';
+      panel.style.color = '#e5e7eb';
+      panel.style.borderRadius = '12px';
+      panel.style.boxShadow = '0 18px 45px rgba(15,23,42,0.55)';
+      panel.style.fontFamily = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif";
+      panel.style.display = 'flex';
+      panel.style.flexDirection = 'column';
+      panel.style.overflow = 'hidden';
+
+      const header = document.createElement('div');
+      header.style.display = 'flex';
+      header.style.alignItems = 'center';
+      header.style.justifyContent = 'space-between';
+      header.style.padding = '12px 16px';
+      header.style.borderBottom = '1px solid rgba(148,163,184,0.25)';
+
+      const title = document.createElement('div');
+      title.style.fontSize = '14px';
+      title.style.fontWeight = '600';
+      title.textContent = `SEMrush 反链提取 - 候选 ${payload.items.length} / 总行 ${payload.totalRows}`;
+
+      const closeBtn = document.createElement('button');
+      closeBtn.textContent = '×';
+      closeBtn.style.border = 'none';
+      closeBtn.style.background = 'transparent';
+      closeBtn.style.color = '#9ca3af';
+      closeBtn.style.cursor = 'pointer';
+      closeBtn.style.fontSize = '18px';
+      closeBtn.addEventListener('click', () => panel.remove());
+
+      header.appendChild(title);
+      header.appendChild(closeBtn);
+
+      const stats = document.createElement('div');
+      stats.style.display = 'flex';
+      stats.style.flexWrap = 'wrap';
+      stats.style.gap = '12px';
+      stats.style.padding = '10px 16px';
+      stats.style.fontSize = '12px';
+      stats.style.borderBottom = '1px solid rgba(148,163,184,0.15)';
+      stats.innerHTML = `
+        <span><strong style="color:#93c5fd">目标域名：</strong>${payload.targetDomain || '未识别'}</span>
+        <span><strong style="color:#22c55e">保留：</strong>${payload.items.length}</span>
+        <span><strong style="color:#f59e0b">过滤：</strong>${payload.filteredOutCount}</span>
+      `;
+
+      const list = document.createElement('div');
+      list.style.flex = '1';
+      list.style.overflowY = 'auto';
+      list.style.padding = '10px 12px';
+
+      if (payload.items.length === 0) {
+        list.innerHTML = '<div style="text-align:center;color:#9ca3af;padding:24px">当前页没有提取到足够像评论/论坛/博客文章的候选链接。</div>';
+      } else {
+        payload.items.slice(0, 120).forEach((item, index) => {
+          const row = document.createElement('div');
+          row.style.display = 'grid';
+          row.style.gridTemplateColumns = '44px 76px 1fr';
+          row.style.alignItems = 'start';
+          row.style.gap = '10px';
+          row.style.padding = '8px 10px';
+          row.style.borderBottom = '1px solid rgba(148,163,184,0.08)';
+
+          const num = document.createElement('div');
+          num.textContent = String(index + 1);
+          num.style.color = '#94a3b8';
+          num.style.fontSize = '12px';
+
+          const badge = document.createElement('span');
+          badge.textContent = `${item.priority.toUpperCase()} ${item.score}`;
+          badge.style.display = 'inline-flex';
+          badge.style.alignItems = 'center';
+          badge.style.justifyContent = 'center';
+          badge.style.padding = '4px 8px';
+          badge.style.borderRadius = '999px';
+          badge.style.fontSize = '10px';
+          badge.style.fontWeight = '700';
+          badge.style.background = item.priority === 'high'
+            ? 'rgba(34,197,94,0.18)'
+            : item.priority === 'medium'
+              ? 'rgba(59,130,246,0.18)'
+              : 'rgba(245,158,11,0.18)';
+          badge.style.color = item.priority === 'high'
+            ? '#4ade80'
+            : item.priority === 'medium'
+              ? '#93c5fd'
+              : '#fbbf24';
+
+          const content = document.createElement('div');
+          const link = document.createElement('a');
+          link.href = item.url;
+          link.target = '_blank';
+          link.rel = 'noreferrer noopener';
+          link.textContent = item.url;
+          link.style.color = '#60a5fa';
+          link.style.textDecoration = 'none';
+          link.style.wordBreak = 'break-all';
+          link.style.fontSize = '12px';
+
+          const meta = document.createElement('div');
+          meta.style.marginTop = '4px';
+          meta.style.fontSize = '11px';
+          meta.style.color = '#94a3b8';
+          meta.textContent = `${item.sourceDomain} | ${item.type} | ${item.reasonText}`;
+
+          content.appendChild(link);
+          content.appendChild(meta);
+          row.appendChild(num);
+          row.appendChild(badge);
+          row.appendChild(content);
+          list.appendChild(row);
+        });
+      }
+
+      const actions = document.createElement('div');
+      actions.style.display = 'flex';
+      actions.style.flexWrap = 'wrap';
+      actions.style.gap = '10px';
+      actions.style.padding = '12px 16px 16px';
+
+      const exportBtn = document.createElement('button');
+      exportBtn.textContent = '导出候选 CSV';
+      exportBtn.style.margin = '0';
+      exportBtn.style.padding = '8px 14px';
+      exportBtn.style.border = 'none';
+      exportBtn.style.borderRadius = '6px';
+      exportBtn.style.background = 'linear-gradient(135deg, #2563eb, #4f46e5)';
+      exportBtn.style.color = '#fff';
+      exportBtn.style.fontSize = '12px';
+      exportBtn.style.cursor = 'pointer';
+      exportBtn.disabled = payload.items.length === 0;
+      exportBtn.addEventListener('click', () => {
+        if (payload.items.length === 0) return;
+        downloadCsv(payload.fileName, buildSemrushCandidateCsv(payload));
+      });
+
+      const openBatchBtn = document.createElement('button');
+      openBatchBtn.textContent = '送去批量页';
+      openBatchBtn.style.padding = '8px 14px';
+      openBatchBtn.style.border = '1px solid rgba(148,163,184,0.4)';
+      openBatchBtn.style.borderRadius = '6px';
+      openBatchBtn.style.background = 'rgba(30,41,59,0.88)';
+      openBatchBtn.style.color = '#fff';
+      openBatchBtn.style.fontSize = '12px';
+      openBatchBtn.style.cursor = 'pointer';
+      openBatchBtn.disabled = payload.items.length === 0;
+      openBatchBtn.addEventListener('click', async () => {
+        if (payload.items.length === 0) return;
+        openBatchBtn.disabled = true;
+        try {
+          await openSemrushBatch(payload, false);
+        } catch (error) {
+          alert(`打开批量页失败：${error.message || error}`);
+          openBatchBtn.disabled = false;
+        }
+      });
+
+      const autoStartBtn = document.createElement('button');
+      autoStartBtn.textContent = '直接开始批量';
+      autoStartBtn.style.padding = '8px 14px';
+      autoStartBtn.style.border = '1px solid rgba(34,197,94,0.28)';
+      autoStartBtn.style.borderRadius = '6px';
+      autoStartBtn.style.background = 'rgba(22,163,74,0.88)';
+      autoStartBtn.style.color = '#fff';
+      autoStartBtn.style.fontSize = '12px';
+      autoStartBtn.style.cursor = 'pointer';
+      autoStartBtn.disabled = payload.items.length === 0;
+      autoStartBtn.addEventListener('click', async () => {
+        if (payload.items.length === 0) return;
+        autoStartBtn.disabled = true;
+        try {
+          await openSemrushBatch(payload, true);
+        } catch (error) {
+          alert(`启动批量失败：${error.message || error}`);
+          autoStartBtn.disabled = false;
+        }
+      });
+
+      actions.appendChild(exportBtn);
+      actions.appendChild(openBatchBtn);
+      actions.appendChild(autoStartBtn);
+
+      panel.appendChild(header);
+      panel.appendChild(stats);
+      panel.appendChild(list);
+      panel.appendChild(actions);
+      document.body.appendChild(panel);
     }
 
     function showOutlinksPanel() {
@@ -3648,7 +5014,7 @@
     }
 
     const outlinkBtn = document.createElement('button');
-    outlinkBtn.textContent = '分析外链';
+    outlinkBtn.textContent = isSemrushBacklinksPage() ? '提取反链' : '分析外链';
     outlinkBtn.style.border = 'none';
     outlinkBtn.style.borderRadius = '999px';
     outlinkBtn.style.padding = '7px 10px';
@@ -3657,16 +5023,1195 @@
     outlinkBtn.style.background = 'rgba(15,23,42,0.8)';
     outlinkBtn.style.color = '#e5e7eb';
     outlinkBtn.style.border = '1px solid rgba(148,163,184,0.6)';
-    outlinkBtn.addEventListener('click', showOutlinksPanel);
+    outlinkBtn.addEventListener('click', () => {
+      if (isSemrushBacklinksPage()) {
+        showSemrushBacklinksPanel();
+        return;
+      }
+      showOutlinksPanel();
+    });
 
     btnRow.appendChild(generateBtn);
     btnRow.appendChild(outlinkBtn);
     btnRow.appendChild(copyBtn);
   }
 
+  const PREPARED_BATCH_IMPORT_KEY = 'prepared_batch_import';
+
+  function normalizeSemrushHostname(value) {
+    return String(value || '').trim().replace(/^www\./i, '').toLowerCase();
+  }
+
+  function parseSemrushHttpUrl(value) {
+    try {
+      const url = new URL(String(value || '').trim());
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+        return null;
+      }
+      return url;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function isSemrushInternalHost(hostname) {
+    const host = normalizeSemrushHostname(hostname);
+    return host === 'semrush.com' || host.endsWith('.semrush.com');
+  }
+
+  function isSemrushInternalAnalyticsUrlForExport(urlLike) {
+    const parsed = urlLike instanceof URL ? urlLike : parseSemrushHttpUrl(urlLike);
+    if (!parsed) return false;
+
+    const host = normalizeSemrushHostname(parsed.hostname);
+    const currentHost = normalizeSemrushHostname(window.location.hostname);
+    const path = String(parsed.pathname || '').toLowerCase();
+    const href = String(parsed.href || '').toLowerCase();
+
+    if (isSemrushInternalHost(host)) return true;
+    if (host === currentHost && path.startsWith('/analytics/backlinks/')) return true;
+    if (host === currentHost && path.startsWith('/analytics/')) return true;
+    if (href.includes('/analytics/backlinks/overview/')) return true;
+
+    /* const genericTriggers = findCommentTriggerElements();
+    for (const triggerEl of genericTriggers) {
+      console.log('[AutoComment] 尝试通用评论入口:', (triggerEl.textContent || '').trim());
+      const ready = await clickCommentTriggerAndWait(triggerEl);
+      if (ready) {
+        console.log('[AutoComment] 通用评论入口触发成功');
+        return true;
+      }
+    }
+
+    const genericTriggers = findCommentTriggerElements();
+    for (const triggerEl of genericTriggers) {
+      console.log('[AutoComment] 尝试通用评论入口:', (triggerEl.textContent || '').trim());
+      const ready = await clickCommentTriggerAndWait(triggerEl);
+      if (ready) {
+        console.log('[AutoComment] 通用评论入口触发成功');
+        return true;
+      }
+    }
+
+    */
+    return false;
+  }
+
+  function isSameOrSubdomainForExport(hostname, targetDomain) {
+    const host = normalizeSemrushHostname(hostname);
+    const target = normalizeSemrushHostname(targetDomain);
+    if (!host || !target) return false;
+    return host === target || host.endsWith(`.${target}`);
+  }
+
+  function isSemrushBacklinksPage() {
+    const href = String(window.location.href || '').toLowerCase();
+    if (href.includes('/analytics/backlinks/backlinks') || href.includes('searchtype=domain') || href.includes('backlink')) {
+      return true;
+    }
+
+    const bodyText = String(document.body?.innerText || '').slice(0, 4000).toLowerCase();
+    return (
+      bodyText.includes('反向链接') ||
+      bodyText.includes('backlinks') ||
+      (bodyText.includes('源页面标题和 url') && bodyText.includes('锚链接和目标 url'))
+    );
+  }
+
+  function getSemrushTargetDomainForExport() {
+    const inputSelectors = [
+      'input[type="search"]',
+      'input[aria-label*="搜索"]',
+      'input[aria-label*="Search"]',
+      'input[placeholder*="domain"]',
+      'input[placeholder*="域名"]'
+    ];
+
+    for (const selector of inputSelectors) {
+      const input = document.querySelector(selector);
+      const value = String(input?.value || '').trim();
+      if (value && !value.includes('/') && value.includes('.')) {
+        return value.replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+      }
+    }
+
+    const headingText = String(document.querySelector('h1')?.textContent || '').trim();
+    const match = headingText.match(/([a-z0-9.-]+\.[a-z]{2,})(?!.*[a-z0-9.-]+\.[a-z]{2,})/i);
+    return match ? match[1] : '';
+  }
+
+  function extractSemrushBacklinkRowsForExport() {
+    const root = document.querySelector('main') || document.querySelector('[role="main"]') || document.body;
+    const selector = ['[role="row"]', 'tr', '[data-ui-name*="Table.Row"]', '[data-testid*="row"]'].join(',');
+    const rows = [];
+    const seenSourceUrls = new Set();
+
+    Array.from(root.querySelectorAll(selector)).forEach((rowEl) => {
+      const rowText = String(rowEl.innerText || '').replace(/\s+/g, ' ').trim();
+      if (rowText.length < 20) return;
+
+      const looksLikeDataRow =
+        !!rowEl.querySelector('input[type="checkbox"]') ||
+        /\d{4}[./-]\d{1,2}[./-]\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日|天前|days? ago|hours? ago/i.test(rowText);
+      if (!looksLikeDataRow) return;
+
+      const anchors = Array.from(rowEl.querySelectorAll('a[href]')).filter((anchor) => {
+        const parsed = parseSemrushHttpUrl(anchor.href);
+        return parsed && !isSemrushInternalAnalyticsUrlForExport(parsed);
+      });
+      if (anchors.length === 0) return;
+
+      const sourceAnchor = anchors[0];
+      const sourceUrl = sourceAnchor.href;
+      const sourceParsed = parseSemrushHttpUrl(sourceUrl);
+      if (!sourceParsed || seenSourceUrls.has(sourceUrl)) return;
+      const targetDomain = getSemrushTargetDomainForExport();
+      if (isSameOrSubdomainForExport(sourceParsed.hostname, targetDomain)) return;
+
+      seenSourceUrls.add(sourceUrl);
+      rows.push({
+        sourceUrl,
+        sourceDomain: sourceParsed.hostname,
+        sourceTitle: String(sourceAnchor.textContent || '').trim(),
+        targetDomain,
+        rowText
+      });
+    });
+
+    return rows;
+  }
+
+  function scoreSemrushCandidateForExport(row) {
+    const parsed = parseSemrushHttpUrl(row?.sourceUrl || '');
+    if (!parsed) {
+      return { score: -999, isCandidate: false, type: 'site', priority: 'discard', reasons: ['URL 无效'] };
+    }
+
+    const host = normalizeSemrushHostname(parsed.hostname);
+    const path = decodeURIComponent(String(parsed.pathname || '').toLowerCase());
+    const title = String(row?.sourceTitle || '').toLowerCase();
+    const rowText = String(row?.rowText || '').toLowerCase();
+    const combined = `${host} ${path} ${title} ${rowText}`;
+    const reasons = [];
+    let score = 0;
+    const isRootPath = !path || path === '/';
+    const articlePathSignal = /(\/blog\/|\/post\/|\/article\/|\/news\/|\/story\/|\/entry\/|\/\d{4}\/\d{2}\/|\/\d{4}\/\d{1,2}\/\d{1,2}\/|\.html?$)/.test(path);
+    const datedArchiveSignal = /\/20\d{2}\/\d{1,2}(\/|$)/.test(path);
+    const htmlPageSignal = /\.html?($|\?)/.test(path);
+    const deepContentPathSignal = path.split('/').filter(Boolean).length >= 2 && !/(\/tag\/|\/tags\/|\/category\/|\/categories\/|\/author\/|\/search\/|\/about|\/contact|\/privacy|\/terms)/.test(path);
+    const blogCommentSignal = /(leave a reply|leave a comment|post comment|submit comment|your email address will not be published|replytocom=|comment-page-\d+|#comment|#respond|发表评论|评论|留言|回复)/.test(combined);
+    const nofollowSignal = /\bnofollow\b/.test(combined);
+    const blogHostSignal = /(^blog\.|\.blog\.|blogspot\.com$|wordpress\.com$|typepad\.com$|substack\.com$)/.test(host);
+    const forumSignal = /(forum|thread|topic|discussion|community|board)/.test(combined);
+
+    const addScore = (delta, reason) => {
+      score += delta;
+      reasons.push(reason);
+    };
+
+    if (/(blogspot\.com|wordpress\.com|typepad\.com|livejournal\.com|weebly\.com|tumblr\.com|substack\.com)$/.test(host)) addScore(28, '博客平台');
+    if (blogHostSignal) addScore(12, '博客域名');
+    if (articlePathSignal) addScore(14, '文章页结构');
+    if (blogCommentSignal) addScore(30, '评论足迹');
+    if (nofollowSignal) addScore(8, 'nofollow 足迹');
+    if (forumSignal) addScore(-10, '论坛页，非 blog comment 优先');
+    if (/(wiki|wikipedia|fandom)/.test(combined)) addScore(-60, 'wiki 类页面');
+    if (/(youtube\.com|youtu\.be|facebook\.com|twitter\.com|x\.com|instagram\.com|linkedin\.com|pinterest\.com|github\.com|gitlab\.com|amazon\.|imdb\.com|quora\.com)/.test(host)) addScore(-45, '非目标平台');
+    if (/\.(jpg|jpeg|png|gif|svg|pdf|zip|rar|docx?|xlsx?)($|\?)/.test(path)) addScore(-50, '资源文件');
+    if (/(\/tag\/|\/tags\/|\/category\/|\/categories\/|\/author\/|\/search\/|\/login|\/signup|\/register|\/privacy|\/terms|\/account|\/wp-admin|\/about|\/contact|\/advertise|\/sponsor|\/feed\/?$|\/page\/\d+\/?$)/.test(path)) addScore(-18, '非文章/评论页');
+    if (isRootPath && !articlePathSignal && !blogCommentSignal) addScore(-35, '首页/站点页');
+
+    const type = blogCommentSignal || articlePathSignal || blogHostSignal
+      ? 'blog'
+      : /(forum|thread|topic|discussion|board|community)/.test(combined)
+      ? 'forum'
+      : 'site';
+    if (datedArchiveSignal) score += 10;
+    if (htmlPageSignal) score += 8;
+    if (deepContentPathSignal) score += 6;
+    const isCandidate = !!(
+      blogCommentSignal ||
+      (type === 'blog' && score >= 12) ||
+      ((datedArchiveSignal || htmlPageSignal) && score >= 10)
+    );
+
+    const priority = score >= 45 ? 'high' : score >= 30 ? 'medium' : score >= 18 ? 'low' : 'discard';
+
+    return { score, isCandidate, type, priority, reasons };
+  }
+
+  function buildSemrushCommentCandidatePayload() {
+    const extractedRows = extractSemrushBacklinkRowsForExport();
+    const items = [];
+    let filteredOutCount = 0;
+
+    extractedRows.forEach((row) => {
+      const score = scoreSemrushCandidateForExport(row);
+      if (!score.isCandidate) {
+        filteredOutCount++;
+        return;
+      }
+
+      const targetDomain = String(row.targetDomain || '').trim();
+      items.push({
+        url: row.sourceUrl,
+        sourceDomain: row.sourceDomain,
+        targetDomain,
+        type: score.type,
+        score: score.score,
+        priority: score.priority,
+        reasonText: score.reasons.join(' / '),
+        sourceTitle: row.sourceTitle,
+        originalRow: ['', row.sourceUrl, row.sourceDomain, targetDomain, score.type, '']
+      });
+    });
+
+    items.sort((a, b) => b.score - a.score || a.url.localeCompare(b.url));
+
+    return {
+      source: 'semrush_backlinks',
+      createdAt: Date.now(),
+      targetDomain: getSemrushTargetDomainForExport(),
+      totalRows: extractedRows.length,
+      filteredOutCount,
+      items,
+      fileName: `semrush-comment-candidates-${getSemrushTargetDomainForExport() || 'export'}.csv`
+    };
+  }
+
+  function escapeSemrushCsvValue(value) {
+    const str = String(value == null ? '' : value);
+    if (str.includes('"') || str.includes(',') || str.includes('\n')) {
+      return `"${str.replace(/"/g, '""')}"`;
+    }
+    return str;
+  }
+
+  function buildSemrushCandidateCsv(payload) {
+    const header = ['页面AS', '原URL', 'URL对应域名', '目标域名', '类型', '外部链接数量', '自动评论运行结果'];
+    const lines = payload.items.map((item) => [
+      '',
+      item.url,
+      item.sourceDomain,
+      item.targetDomain || '',
+      item.type || 'blog',
+      '',
+      ''
+    ].map(escapeSemrushCsvValue).join(','));
+    return ['\uFEFF' + header.map(escapeSemrushCsvValue).join(','), ...lines].join('\n');
+  }
+
+  function downloadCsvFile(filename, content) {
+    const blob = new Blob([content], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
+
+  async function openSemrushBatchPage(payload, autoStart) {
+    await new Promise((resolve, reject) => {
+      chrome.storage.local.set({ [PREPARED_BATCH_IMPORT_KEY]: payload }, () => {
+        if (chrome.runtime.lastError) {
+          reject(new Error(chrome.runtime.lastError.message));
+          return;
+        }
+        resolve();
+      });
+    });
+
+    await new Promise((resolve, reject) => {
+      chrome.runtime.sendMessage({ type: 'OPEN_BATCH_PAGE', autoStart: !!autoStart }, (response) => {
+        if (chrome.runtime.lastError) {
+          reject(new Error(chrome.runtime.lastError.message));
+          return;
+        }
+        if (!response?.ok) {
+          reject(new Error(response?.error || '打开批量页失败'));
+          return;
+        }
+        resolve(response);
+      });
+    });
+  }
+
+  function showSemrushBacklinksPanel() {
+    const existing = document.getElementById('auto-comment-semrush-panel');
+    if (existing) existing.remove();
+
+    const payload = buildSemrushCommentCandidatePayload();
+
+    const panel = document.createElement('div');
+    panel.id = 'auto-comment-semrush-panel';
+    panel.style.position = 'fixed';
+    panel.style.left = '50%';
+    panel.style.top = '50%';
+    panel.style.transform = 'translate(-50%, -50%)';
+    panel.style.width = '760px';
+    panel.style.maxWidth = '92vw';
+    panel.style.maxHeight = '84vh';
+    panel.style.zIndex = '2147483647';
+    panel.style.background = 'rgba(15,23,42,0.98)';
+    panel.style.color = '#e5e7eb';
+    panel.style.borderRadius = '12px';
+    panel.style.boxShadow = '0 18px 45px rgba(15,23,42,0.55)';
+    panel.style.fontFamily = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif";
+    panel.style.display = 'flex';
+    panel.style.flexDirection = 'column';
+    panel.style.overflow = 'hidden';
+
+    const header = document.createElement('div');
+    header.style.display = 'flex';
+    header.style.alignItems = 'center';
+    header.style.justifyContent = 'space-between';
+    header.style.padding = '12px 16px';
+    header.style.borderBottom = '1px solid rgba(148,163,184,0.25)';
+
+    const title = document.createElement('div');
+    title.style.fontSize = '14px';
+    title.style.fontWeight = '600';
+    title.textContent = `SEMrush 反链提取 - 候选 ${payload.items.length} / 总行 ${payload.totalRows}`;
+
+    const closeBtn = document.createElement('button');
+    closeBtn.textContent = '×';
+    closeBtn.style.border = 'none';
+    closeBtn.style.background = 'transparent';
+    closeBtn.style.color = '#9ca3af';
+    closeBtn.style.cursor = 'pointer';
+    closeBtn.style.fontSize = '18px';
+    closeBtn.addEventListener('click', () => panel.remove());
+
+    header.appendChild(title);
+    header.appendChild(closeBtn);
+
+    const stats = document.createElement('div');
+    stats.style.display = 'flex';
+    stats.style.flexWrap = 'wrap';
+    stats.style.gap = '12px';
+    stats.style.padding = '10px 16px';
+    stats.style.fontSize = '12px';
+    stats.style.borderBottom = '1px solid rgba(148,163,184,0.15)';
+    stats.innerHTML = `
+      <span><strong style="color:#93c5fd">目标域名：</strong>${payload.targetDomain || '未识别'}</span>
+      <span><strong style="color:#22c55e">保留：</strong>${payload.items.length}</span>
+      <span><strong style="color:#f59e0b">过滤：</strong>${payload.filteredOutCount}</span>
+    `;
+
+    const list = document.createElement('div');
+    list.style.flex = '1';
+    list.style.overflowY = 'auto';
+    list.style.padding = '10px 12px';
+
+    if (payload.items.length === 0) {
+      list.innerHTML = '<div style="text-align:center;color:#9ca3af;padding:24px">当前页没有提取到足够像评论/论坛/博客文章的候选链接。</div>';
+    } else {
+      payload.items.slice(0, 120).forEach((item, index) => {
+        const row = document.createElement('div');
+        row.style.display = 'grid';
+        row.style.gridTemplateColumns = '44px 76px 1fr';
+        row.style.alignItems = 'start';
+        row.style.gap = '10px';
+        row.style.padding = '8px 10px';
+        row.style.borderBottom = '1px solid rgba(148,163,184,0.08)';
+
+        const num = document.createElement('div');
+        num.textContent = String(index + 1);
+        num.style.color = '#94a3b8';
+        num.style.fontSize = '12px';
+
+        const badge = document.createElement('span');
+        badge.textContent = `${item.priority.toUpperCase()} ${item.score}`;
+        badge.style.display = 'inline-flex';
+        badge.style.alignItems = 'center';
+        badge.style.justifyContent = 'center';
+        badge.style.padding = '4px 8px';
+        badge.style.borderRadius = '999px';
+        badge.style.fontSize = '10px';
+        badge.style.fontWeight = '700';
+        badge.style.background = item.priority === 'high'
+          ? 'rgba(34,197,94,0.18)'
+          : item.priority === 'medium'
+            ? 'rgba(59,130,246,0.18)'
+            : 'rgba(245,158,11,0.18)';
+        badge.style.color = item.priority === 'high'
+          ? '#4ade80'
+          : item.priority === 'medium'
+            ? '#93c5fd'
+            : '#fbbf24';
+
+        const content = document.createElement('div');
+        const link = document.createElement('a');
+        link.href = item.url;
+        link.target = '_blank';
+        link.rel = 'noreferrer noopener';
+        link.textContent = item.url;
+        link.style.color = '#60a5fa';
+        link.style.textDecoration = 'none';
+        link.style.wordBreak = 'break-all';
+        link.style.fontSize = '12px';
+
+        const meta = document.createElement('div');
+        meta.style.marginTop = '4px';
+        meta.style.fontSize = '11px';
+        meta.style.color = '#94a3b8';
+        meta.textContent = `${item.sourceDomain} | ${item.type} | ${item.reasonText}`;
+
+        content.appendChild(link);
+        content.appendChild(meta);
+        row.appendChild(num);
+        row.appendChild(badge);
+        row.appendChild(content);
+        list.appendChild(row);
+      });
+    }
+
+    const actions = document.createElement('div');
+    actions.style.display = 'flex';
+    actions.style.flexWrap = 'wrap';
+    actions.style.gap = '10px';
+    actions.style.padding = '12px 16px 16px';
+
+    const exportBtn = document.createElement('button');
+    exportBtn.textContent = '导出候选 CSV';
+    exportBtn.style.padding = '8px 14px';
+    exportBtn.style.border = 'none';
+    exportBtn.style.borderRadius = '6px';
+    exportBtn.style.background = 'linear-gradient(135deg, #2563eb, #4f46e5)';
+    exportBtn.style.color = '#fff';
+    exportBtn.style.fontSize = '12px';
+    exportBtn.style.cursor = 'pointer';
+    exportBtn.disabled = payload.items.length === 0;
+    exportBtn.addEventListener('click', () => {
+      if (payload.items.length === 0) return;
+      downloadCsvFile(payload.fileName, buildSemrushCandidateCsv(payload));
+    });
+
+    const openBatchBtn = document.createElement('button');
+    openBatchBtn.textContent = '送去批量页';
+    openBatchBtn.style.padding = '8px 14px';
+    openBatchBtn.style.border = '1px solid rgba(148,163,184,0.4)';
+    openBatchBtn.style.borderRadius = '6px';
+    openBatchBtn.style.background = 'rgba(30,41,59,0.88)';
+    openBatchBtn.style.color = '#fff';
+    openBatchBtn.style.fontSize = '12px';
+    openBatchBtn.style.cursor = 'pointer';
+    openBatchBtn.disabled = payload.items.length === 0;
+    openBatchBtn.addEventListener('click', async () => {
+      if (payload.items.length === 0) return;
+      openBatchBtn.disabled = true;
+      try {
+        await openSemrushBatchPage(payload, false);
+      } catch (error) {
+        alert(`打开批量页失败：${error.message || error}`);
+        openBatchBtn.disabled = false;
+      }
+    });
+
+    const autoStartBtn = document.createElement('button');
+    autoStartBtn.textContent = '直接开始批量';
+    autoStartBtn.style.padding = '8px 14px';
+    autoStartBtn.style.border = '1px solid rgba(34,197,94,0.28)';
+    autoStartBtn.style.borderRadius = '6px';
+    autoStartBtn.style.background = 'rgba(22,163,74,0.88)';
+    autoStartBtn.style.color = '#fff';
+    autoStartBtn.style.fontSize = '12px';
+    autoStartBtn.style.cursor = 'pointer';
+    autoStartBtn.disabled = payload.items.length === 0;
+    autoStartBtn.addEventListener('click', async () => {
+      if (payload.items.length === 0) return;
+      autoStartBtn.disabled = true;
+      try {
+        await openSemrushBatchPage(payload, true);
+      } catch (error) {
+        alert(`启动批量失败：${error.message || error}`);
+        autoStartBtn.disabled = false;
+      }
+    });
+
+    actions.appendChild(exportBtn);
+    actions.appendChild(openBatchBtn);
+    actions.appendChild(autoStartBtn);
+
+    panel.appendChild(header);
+    panel.appendChild(stats);
+    panel.appendChild(list);
+    panel.appendChild(actions);
+    document.body.appendChild(panel);
+  }
+
   // ====== 独立外链导出浮窗按钮 ======
   // 不依赖 AI 面板自动打开设置；批量任务打开博客页时也必须能直接点击并下载 CSV。
+  function createSemrushAggregatePayload() {
+    const targetDomain = getSemrushTargetDomainForExport();
+    return {
+      source: 'semrush_backlinks',
+      createdAt: Date.now(),
+      targetDomain,
+      totalRows: 0,
+      filteredOutCount: 0,
+      items: [],
+      pagesCollected: [],
+      fileName: `semrush-comment-candidates-${targetDomain || 'export'}.csv`
+    };
+  }
+
+  function normalizeSemrushCollectedPage(pageNumber) {
+    const page = Number(pageNumber || 0);
+    return page > 0 ? page : 1;
+  }
+
+  function enrichSemrushPayloadWithPage(payload, pageNumber) {
+    const nextPayload = payload || createSemrushAggregatePayload();
+    const pagesCollected = Array.isArray(nextPayload.pagesCollected) ? nextPayload.pagesCollected.slice() : [];
+    const page = normalizeSemrushCollectedPage(pageNumber);
+    if (!pagesCollected.includes(page)) {
+      pagesCollected.push(page);
+      pagesCollected.sort((a, b) => a - b);
+    }
+
+    return {
+      ...nextPayload,
+      targetDomain: nextPayload.targetDomain || getSemrushTargetDomainForExport(),
+      pagesCollected
+    };
+  }
+
+  function mergeSemrushAggregatePayload(basePayload, nextPayload) {
+    const base = basePayload || createSemrushAggregatePayload();
+    const next = nextPayload || createSemrushAggregatePayload();
+    const itemsByUrl = new Map();
+
+    base.items.forEach((item) => {
+      if (item?.url) itemsByUrl.set(item.url, { ...item });
+    });
+
+    next.items.forEach((item) => {
+      if (!item?.url) return;
+      const existing = itemsByUrl.get(item.url);
+      if (!existing || Number(item.score || 0) > Number(existing.score || 0)) {
+        itemsByUrl.set(item.url, { ...item });
+      }
+    });
+
+    return {
+      source: 'semrush_backlinks',
+      createdAt: base.createdAt || Date.now(),
+      targetDomain: base.targetDomain || next.targetDomain || getSemrushTargetDomainForExport(),
+      totalRows: Number(base.totalRows || 0) + Number(next.totalRows || 0),
+      filteredOutCount: Number(base.filteredOutCount || 0) + Number(next.filteredOutCount || 0),
+      items: Array.from(itemsByUrl.values()).sort((a, b) => b.score - a.score || a.url.localeCompare(b.url)),
+      pagesCollected: Array.from(new Set([...(base.pagesCollected || []), ...(next.pagesCollected || [])]))
+        .filter((page) => Number(page) > 0)
+        .sort((a, b) => a - b),
+      fileName: next.fileName || base.fileName || createSemrushAggregatePayload().fileName
+    };
+  }
+
+  function getSemrushCurrentPageNumberV2() {
+    try {
+      const url = new URL(window.location.href);
+      const page = Number(url.searchParams.get('page') || '1');
+      if (page > 0) return page;
+    } catch (_) {}
+
+    const currentPageEl = document.querySelector('[aria-current="page"], [data-active="true"]');
+    const currentText = String(currentPageEl?.textContent || currentPageEl?.getAttribute?.('aria-label') || '');
+    const currentPage = Number(currentText.match(/\d+/)?.[0] || '0');
+    return currentPage > 0 ? currentPage : 1;
+  }
+
+  function getSemrushTotalPagesV2() {
+    const values = new Set();
+
+    Array.from(document.querySelectorAll('a[href], button, [role="button"]')).forEach((el) => {
+      const aria = String(el.getAttribute?.('aria-label') || '').toLowerCase();
+      const href = String(el.getAttribute?.('href') || '');
+      const text = String(el.textContent || '').trim();
+
+      try {
+        if (href) {
+          const resolved = new URL(href, window.location.href);
+          const pageFromHref = Number(resolved.searchParams.get('page') || '0');
+          if (pageFromHref > 0 && pageFromHref < 1000000) {
+            values.add(pageFromHref);
+          }
+        }
+      } catch (_) {}
+
+      if (/last page/.test(aria) || /page \d+/.test(aria)) {
+        const match = aria.match(/\d+/);
+        const page = Number(match?.[0] || '0');
+        if (page > 0 && page < 1000000) {
+          values.add(page);
+        }
+      }
+
+      if (/^\d+$/.test(text)) {
+        const page = Number(text);
+        if (page > 0 && page < 1000000) {
+          values.add(page);
+        }
+      }
+    });
+
+    return values.size ? Math.max(...Array.from(values)) : getSemrushCurrentPageNumberV2();
+  }
+
+  function isSemrushPagerDisabledV2(element) {
+    if (!element) return true;
+    if (element.disabled) return true;
+    if (element.getAttribute('aria-disabled') === 'true') return true;
+    return /(^|\s)(disabled|is-disabled)(\s|$)/.test(String(element.className || '').toLowerCase());
+  }
+
+  function findSemrushPagerButton(kind) {
+    const keywords = kind === 'first'
+      ? ['first page', 'first', '首页']
+      : ['next page', 'next', '下一页'];
+
+    return Array.from(document.querySelectorAll('button, a, [role="button"]')).find((el) => {
+      const raw = `${el.getAttribute?.('aria-label') || ''} ${el.textContent || ''}`.toLowerCase();
+      return keywords.some((keyword) => raw.includes(keyword));
+    }) || null;
+  }
+
+  function getSemrushFirstPageButtonV2() {
+    return findSemrushPagerButton('first');
+  }
+
+  function getSemrushNextPageButtonV2() {
+    return findSemrushPagerButton('next');
+  }
+
+  function getSemrushPageNumberButtonV2(pageNumber) {
+    const target = Number(pageNumber || 0);
+    if (target <= 0) return null;
+
+    return Array.from(document.querySelectorAll('button, a, [role="button"]')).find((el) => {
+      const text = String(el.textContent || '').trim();
+      const aria = String(el.getAttribute?.('aria-label') || '').toLowerCase();
+      const href = String(el.getAttribute?.('href') || '');
+
+      if (text === String(target)) return true;
+      if (aria.includes(`page ${target}`) || aria.includes(`page #${target}`)) return true;
+
+      try {
+        if (href) {
+          const resolved = new URL(href, window.location.href);
+          return Number(resolved.searchParams.get('page') || '0') === target;
+        }
+      } catch (_) {}
+
+      return false;
+    }) || null;
+  }
+
+  function getSemrushPageSignatureV2() {
+    const rows = extractSemrushBacklinkRowsForExport()
+      .slice(0, 8)
+      .map((row) => row.sourceUrl)
+      .join('|');
+    return `${getSemrushCurrentPageNumberV2()}::${rows}`;
+  }
+
+  function isSemrushLoadingV2() {
+    const loadingSelectors = [
+      '[aria-busy="true"]',
+      '[role="progressbar"]',
+      '[data-loading="true"]',
+      '[class*="loading"]',
+      '[class*="skeleton"]',
+      '[class*="spinner"]'
+    ];
+
+    return loadingSelectors.some((selector) => {
+      try {
+        return !!document.querySelector(selector);
+      } catch (_) {
+        return false;
+      }
+    });
+  }
+
+  function getSemrushRowSnapshotV2() {
+    const rows = extractSemrushBacklinkRowsForExport();
+    const urls = rows.slice(0, 10).map((row) => row.sourceUrl).filter(Boolean);
+    return {
+      count: rows.length,
+      signature: urls.join('|')
+    };
+  }
+
+  async function waitForSemrushDataReadyV2(expectedPage, timeoutMs = 45000) {
+    const startTime = Date.now();
+    let lastSnapshot = '';
+    let stableHits = 0;
+    let emptyStableHits = 0;
+
+    while (Date.now() - startTime < timeoutMs) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const currentPage = getSemrushCurrentPageNumberV2();
+      if (expectedPage && currentPage !== expectedPage) {
+        stableHits = 0;
+        emptyStableHits = 0;
+        continue;
+      }
+
+      const snapshot = getSemrushRowSnapshotV2();
+      const loading = isSemrushLoadingV2();
+      const snapshotKey = `${currentPage}::${snapshot.count}::${snapshot.signature}`;
+
+      if (!loading && snapshot.count > 0 && snapshot.signature) {
+        if (snapshotKey === lastSnapshot) {
+          stableHits += 1;
+        } else {
+          stableHits = 1;
+          lastSnapshot = snapshotKey;
+        }
+        emptyStableHits = 0;
+        if (stableHits >= 2) {
+          return snapshot;
+        }
+        continue;
+      }
+
+      if (!loading && snapshot.count === 0) {
+        emptyStableHits += 1;
+        if (emptyStableHits >= 3) {
+          return snapshot;
+        }
+        continue;
+      }
+
+      stableHits = 0;
+      emptyStableHits = 0;
+    }
+
+    throw new Error('SEMrush data rows did not become stable in time');
+  }
+
+  async function waitForSemrushPageChangeV2(previousSignature, previousPage, timeoutMs = 45000) {
+    const startTime = Date.now();
+
+    while (Date.now() - startTime < timeoutMs) {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      const currentPage = getSemrushCurrentPageNumberV2();
+      const currentSignature = getSemrushPageSignatureV2();
+
+      if (currentPage !== previousPage || (currentSignature && currentSignature !== previousSignature)) {
+        const remaining = Math.max(5000, timeoutMs - (Date.now() - startTime));
+        await waitForSemrushDataReadyV2(currentPage, remaining);
+        return;
+      }
+    }
+
+    throw new Error('SEMrush pagination did not finish loading in time');
+  }
+
+  function buildSemrushPageUrlV2(pageNumber) {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set('page', String(pageNumber));
+      return url.toString();
+    } catch (_) {
+      return '';
+    }
+  }
+
+  async function goToNextSemrushPageV2(currentPage) {
+    const totalPages = getSemrushTotalPagesV2();
+    if (currentPage >= totalPages) {
+      return false;
+    }
+
+    const previousSignature = getSemrushPageSignatureV2();
+    const nextPageNumber = currentPage + 1;
+    const numberedButton = getSemrushPageNumberButtonV2(nextPageNumber);
+    if (numberedButton && !isSemrushPagerDisabledV2(numberedButton)) {
+      numberedButton.click();
+      await waitForSemrushPageChangeV2(previousSignature, currentPage);
+      return true;
+    }
+
+    const nextPageButton = getSemrushNextPageButtonV2();
+    if (nextPageButton && !isSemrushPagerDisabledV2(nextPageButton)) {
+      nextPageButton.click();
+      await waitForSemrushPageChangeV2(previousSignature, currentPage);
+      return true;
+    }
+
+    const nextPageUrl = buildSemrushPageUrlV2(nextPageNumber);
+    if (nextPageUrl) {
+      window.location.href = nextPageUrl;
+      await waitForSemrushPageChangeV2(previousSignature, currentPage);
+      return true;
+    }
+
+    return false;
+  }
+
+  function showSemrushBacklinksPanel() {
+    const existing = document.getElementById('auto-comment-semrush-panel');
+    if (existing) existing.remove();
+
+    const state = {
+      payload: enrichSemrushPayloadWithPage(buildSemrushCommentCandidatePayload(), getSemrushCurrentPageNumberV2()),
+      collecting: false,
+      stopRequested: false,
+      statusText: '',
+      errorText: ''
+    };
+
+    const panel = document.createElement('div');
+    panel.id = 'auto-comment-semrush-panel';
+    panel.style.position = 'fixed';
+    panel.style.left = '50%';
+    panel.style.top = '50%';
+    panel.style.transform = 'translate(-50%, -50%)';
+    panel.style.width = '760px';
+    panel.style.maxWidth = '92vw';
+    panel.style.maxHeight = '84vh';
+    panel.style.zIndex = '2147483647';
+    panel.style.background = 'rgba(15,23,42,0.98)';
+    panel.style.color = '#e5e7eb';
+    panel.style.borderRadius = '12px';
+    panel.style.boxShadow = '0 18px 45px rgba(15,23,42,0.55)';
+    panel.style.fontFamily = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif";
+    panel.style.display = 'flex';
+    panel.style.flexDirection = 'column';
+    panel.style.overflow = 'hidden';
+
+    const header = document.createElement('div');
+    header.style.display = 'flex';
+    header.style.alignItems = 'center';
+    header.style.justifyContent = 'space-between';
+    header.style.padding = '12px 16px';
+    header.style.borderBottom = '1px solid rgba(148,163,184,0.25)';
+
+    const title = document.createElement('div');
+    title.style.fontSize = '14px';
+    title.style.fontWeight = '600';
+
+    const closeBtn = document.createElement('button');
+    closeBtn.textContent = '×';
+    closeBtn.style.border = 'none';
+    closeBtn.style.background = 'transparent';
+    closeBtn.style.color = '#9ca3af';
+    closeBtn.style.cursor = 'pointer';
+    closeBtn.style.fontSize = '18px';
+    closeBtn.addEventListener('click', () => panel.remove());
+
+    header.appendChild(title);
+    header.appendChild(closeBtn);
+
+    const stats = document.createElement('div');
+    stats.style.display = 'flex';
+    stats.style.flexWrap = 'wrap';
+    stats.style.gap = '12px';
+    stats.style.padding = '10px 16px';
+    stats.style.fontSize = '12px';
+    stats.style.borderBottom = '1px solid rgba(148,163,184,0.15)';
+
+    const statusBar = document.createElement('div');
+    statusBar.style.padding = '8px 16px';
+    statusBar.style.fontSize = '12px';
+    statusBar.style.borderBottom = '1px solid rgba(148,163,184,0.08)';
+    statusBar.style.color = '#cbd5e1';
+
+    const list = document.createElement('div');
+    list.style.flex = '1';
+    list.style.overflowY = 'auto';
+    list.style.padding = '10px 12px';
+
+    const actions = document.createElement('div');
+    actions.style.display = 'flex';
+    actions.style.flexWrap = 'wrap';
+    actions.style.gap = '10px';
+    actions.style.padding = '12px 16px 16px';
+
+    const exportBtn = document.createElement('button');
+    exportBtn.textContent = '导出候选 CSV';
+    exportBtn.style.padding = '8px 14px';
+    exportBtn.style.border = 'none';
+    exportBtn.style.borderRadius = '6px';
+    exportBtn.style.background = 'linear-gradient(135deg, #2563eb, #4f46e5)';
+    exportBtn.style.color = '#fff';
+    exportBtn.style.fontSize = '12px';
+    exportBtn.style.cursor = 'pointer';
+    exportBtn.addEventListener('click', () => {
+      if (!state.payload.items.length) return;
+      downloadCsvFile(state.payload.fileName, buildSemrushCandidateCsv(state.payload));
+    });
+
+    const openBatchBtn = document.createElement('button');
+    openBatchBtn.textContent = '送去批量页';
+    openBatchBtn.style.padding = '8px 14px';
+    openBatchBtn.style.border = '1px solid rgba(148,163,184,0.4)';
+    openBatchBtn.style.borderRadius = '6px';
+    openBatchBtn.style.background = 'rgba(30,41,59,0.88)';
+    openBatchBtn.style.color = '#fff';
+    openBatchBtn.style.fontSize = '12px';
+    openBatchBtn.style.cursor = 'pointer';
+    openBatchBtn.addEventListener('click', async () => {
+      if (!state.payload.items.length) return;
+      openBatchBtn.disabled = true;
+      try {
+        await openSemrushBatchPage(state.payload, false);
+      } catch (error) {
+        alert(`打开批量页失败：${error.message || error}`);
+      } finally {
+        renderPanel();
+      }
+    });
+
+    const autoStartBtn = document.createElement('button');
+    autoStartBtn.textContent = '直接开始批量';
+    autoStartBtn.style.padding = '8px 14px';
+    autoStartBtn.style.border = '1px solid rgba(34,197,94,0.28)';
+    autoStartBtn.style.borderRadius = '6px';
+    autoStartBtn.style.background = 'rgba(22,163,74,0.88)';
+    autoStartBtn.style.color = '#fff';
+    autoStartBtn.style.fontSize = '12px';
+    autoStartBtn.style.cursor = 'pointer';
+    autoStartBtn.addEventListener('click', async () => {
+      if (!state.payload.items.length) return;
+      autoStartBtn.disabled = true;
+      try {
+        await openSemrushBatchPage(state.payload, true);
+      } catch (error) {
+        alert(`启动批量失败：${error.message || error}`);
+      } finally {
+        renderPanel();
+      }
+    });
+
+    const collectAllBtn = document.createElement('button');
+    collectAllBtn.textContent = '采集全部分页';
+    collectAllBtn.style.padding = '8px 14px';
+    collectAllBtn.style.border = '1px solid rgba(251,191,36,0.3)';
+    collectAllBtn.style.borderRadius = '6px';
+    collectAllBtn.style.background = 'rgba(180,83,9,0.88)';
+    collectAllBtn.style.color = '#fff';
+    collectAllBtn.style.fontSize = '12px';
+    collectAllBtn.style.cursor = 'pointer';
+
+    const stopBtn = document.createElement('button');
+    stopBtn.textContent = '停止采集';
+    stopBtn.style.padding = '8px 14px';
+    stopBtn.style.border = '1px solid rgba(248,113,113,0.25)';
+    stopBtn.style.borderRadius = '6px';
+    stopBtn.style.background = 'rgba(153,27,27,0.88)';
+    stopBtn.style.color = '#fff';
+    stopBtn.style.fontSize = '12px';
+    stopBtn.style.cursor = 'pointer';
+    stopBtn.addEventListener('click', () => {
+      state.stopRequested = true;
+      state.statusText = '正在停止，等待当前页完成...';
+      renderPanel();
+    });
+
+    function renderList(items) {
+      list.innerHTML = '';
+
+      if (!items.length) {
+        list.innerHTML = '<div style="text-align:center;color:#9ca3af;padding:24px">当前没有提取到可用于评论外链的候选 URL。</div>';
+        return;
+      }
+
+      items.slice(0, 150).forEach((item, index) => {
+        const row = document.createElement('div');
+        row.style.display = 'grid';
+        row.style.gridTemplateColumns = '44px 76px 1fr';
+        row.style.alignItems = 'start';
+        row.style.gap = '10px';
+        row.style.padding = '8px 10px';
+        row.style.borderBottom = '1px solid rgba(148,163,184,0.08)';
+
+        const num = document.createElement('div');
+        num.textContent = String(index + 1);
+        num.style.color = '#94a3b8';
+        num.style.fontSize = '12px';
+
+        const badge = document.createElement('span');
+        badge.textContent = `${String(item.priority || 'low').toUpperCase()} ${item.score}`;
+        badge.style.display = 'inline-flex';
+        badge.style.alignItems = 'center';
+        badge.style.justifyContent = 'center';
+        badge.style.padding = '4px 8px';
+        badge.style.borderRadius = '999px';
+        badge.style.fontSize = '10px';
+        badge.style.fontWeight = '700';
+        badge.style.background = item.priority === 'high'
+          ? 'rgba(34,197,94,0.18)'
+          : item.priority === 'medium'
+            ? 'rgba(59,130,246,0.18)'
+            : 'rgba(245,158,11,0.18)';
+        badge.style.color = item.priority === 'high'
+          ? '#4ade80'
+          : item.priority === 'medium'
+            ? '#93c5fd'
+            : '#fbbf24';
+
+        const content = document.createElement('div');
+        const link = document.createElement('a');
+        link.href = item.url;
+        link.target = '_blank';
+        link.rel = 'noreferrer noopener';
+        link.textContent = item.url;
+        link.style.color = '#60a5fa';
+        link.style.textDecoration = 'none';
+        link.style.wordBreak = 'break-all';
+        link.style.fontSize = '12px';
+
+        const meta = document.createElement('div');
+        meta.style.marginTop = '4px';
+        meta.style.fontSize = '11px';
+        meta.style.color = '#94a3b8';
+        meta.textContent = `${item.sourceDomain} | ${item.type} | ${item.reasonText}`;
+
+        content.appendChild(link);
+        content.appendChild(meta);
+        row.appendChild(num);
+        row.appendChild(badge);
+        row.appendChild(content);
+        list.appendChild(row);
+      });
+    }
+
+    function renderPanel() {
+      const payload = state.payload || createSemrushAggregatePayload();
+      const currentPage = getSemrushCurrentPageNumberV2();
+      const totalPages = getSemrushTotalPagesV2();
+
+      title.textContent = `SEMrush 反链提取 - 候选 ${payload.items.length} / 总行 ${payload.totalRows}`;
+      stats.innerHTML = [
+        `<span><strong style="color:#93c5fd">目标域名：</strong>${payload.targetDomain || '未识别'}</span>`,
+        `<span><strong style="color:#22c55e">保留：</strong>${payload.items.length}</span>`,
+        `<span><strong style="color:#f59e0b">过滤：</strong>${payload.filteredOutCount}</span>`,
+        `<span><strong style="color:#a78bfa">当前页：</strong>${currentPage}</span>`,
+        `<span><strong style="color:#f472b6">总页数：</strong>${totalPages}</span>`,
+        `<span><strong style="color:#38bdf8">已采集页：</strong>${(payload.pagesCollected || []).length}</span>`
+      ].join('');
+
+      statusBar.textContent = state.errorText || state.statusText || '可导出当前页，也可直接采集全部分页。';
+      statusBar.style.color = state.errorText ? '#fca5a5' : '#cbd5e1';
+
+      exportBtn.disabled = state.collecting || !payload.items.length;
+      openBatchBtn.disabled = state.collecting || !payload.items.length;
+      autoStartBtn.disabled = state.collecting || !payload.items.length;
+      collectAllBtn.disabled = state.collecting;
+      stopBtn.disabled = !state.collecting;
+      collectAllBtn.style.opacity = state.collecting ? '0.55' : '1';
+      stopBtn.style.opacity = state.collecting ? '1' : '0.55';
+
+      renderList(payload.items);
+    }
+
+    async function collectAllPages() {
+      state.collecting = true;
+      state.stopRequested = false;
+      state.errorText = '';
+      state.payload = createSemrushAggregatePayload();
+      renderPanel();
+
+      try {
+        const currentPage = getSemrushCurrentPageNumberV2();
+        const firstPageButton = getSemrushFirstPageButtonV2();
+        if (currentPage > 1 && firstPageButton && !isSemrushPagerDisabledV2(firstPageButton)) {
+          state.statusText = `正在回到第一页，当前第 ${currentPage} 页...`;
+          renderPanel();
+          const previousSignature = getSemrushPageSignatureV2();
+          firstPageButton.click();
+          await waitForSemrushPageChangeV2(previousSignature, currentPage);
+        }
+
+        while (true) {
+          const pageNumber = getSemrushCurrentPageNumberV2();
+          state.statusText = `正在等待第 ${pageNumber} 页加载完成...`;
+          renderPanel();
+          await waitForSemrushDataReadyV2(pageNumber, 45000);
+          state.statusText = `正在采集第 ${pageNumber} / ${getSemrushTotalPagesV2()} 页...`;
+          renderPanel();
+
+          const totalPages = getSemrushTotalPagesV2();
+          state.statusText = `collecting page ${pageNumber} / ${totalPages} ...`;
+          renderPanel();
+
+          const pagePayload = enrichSemrushPayloadWithPage(buildSemrushCommentCandidatePayload(), pageNumber);
+          state.payload = mergeSemrushAggregatePayload(state.payload, pagePayload);
+          renderPanel();
+
+          if (state.stopRequested) {
+            state.statusText = `已停止，已采集 ${(state.payload.pagesCollected || []).length} 页。`;
+            break;
+          }
+
+          if (pageNumber >= totalPages) {
+            state.statusText = `采集完成，共 ${(state.payload.pagesCollected || []).length} 页。`;
+            break;
+          }
+
+          const moved = await goToNextSemrushPageV2(pageNumber);
+          if (!moved) {
+            state.statusText = `翻页中断，当前停在第 ${pageNumber} / ${totalPages} 页。`;
+            break;
+          }
+          continue;
+
+          const nextPageButton = getSemrushNextPageButtonV2();
+          if (!nextPageButton || isSemrushPagerDisabledV2(nextPageButton)) {
+            state.statusText = `采集完成，共 ${(state.payload.pagesCollected || []).length} 页。`;
+            break;
+          }
+
+          const previousSignature = getSemrushPageSignatureV2();
+          nextPageButton.click();
+          await waitForSemrushPageChangeV2(previousSignature, pageNumber);
+        }
+      } catch (error) {
+        state.errorText = `采集失败：${error.message || error}`;
+      } finally {
+        state.collecting = false;
+        state.stopRequested = false;
+        renderPanel();
+      }
+    }
+
+    collectAllBtn.addEventListener('click', () => {
+      collectAllPages();
+    });
+
+    actions.appendChild(exportBtn);
+    actions.appendChild(openBatchBtn);
+    actions.appendChild(autoStartBtn);
+    actions.appendChild(collectAllBtn);
+    actions.appendChild(stopBtn);
+
+    panel.appendChild(header);
+    panel.appendChild(stats);
+    panel.appendChild(statusBar);
+    panel.appendChild(list);
+    panel.appendChild(actions);
+    document.body.appendChild(panel);
+    renderPanel();
+  }
+
   function analyzePageOutlinksForExport() {
+    if (isSemrushBacklinksPage()) {
+      return buildSemrushCommentCandidatePayload().items.map((item) => ({
+        url: item.url,
+        text: item.reasonText || item.sourceTitle || '',
+        host: item.sourceDomain,
+        isNofollow: false,
+        isDofollow: true
+      }));
+    }
+
     const links = Array.from(document.querySelectorAll('a[href]'));
     const currentHost = window.location.hostname;
     const currentDomain = currentHost.replace(/^www\./, '');
@@ -3709,6 +6254,20 @@
   }
 
   function exportPageOutlinksCsv() {
+    if (isSemrushBacklinksPage()) {
+      const payload = buildSemrushCommentCandidatePayload();
+      if (payload.items.length === 0) {
+        alert('当前页没有提取到可用于批量评论的候选链接。');
+        return;
+      }
+      downloadCsvFile(payload.fileName, buildSemrushCandidateCsv(payload));
+      console.log('[AutoComment] 已导出 SEMrush 候选 CSV:', {
+        targetDomain: payload.targetDomain,
+        count: payload.items.length
+      });
+      return;
+    }
+
     const outlinks = analyzePageOutlinksForExport();
     const csvHost = window.location.hostname || 'unknown-host';
     const csvContent = [
@@ -3743,10 +6302,10 @@
     const btn = document.createElement('button');
     btn.id = 'auto-comment-export-outlinks-btn';
     btn.type = 'button';
-    btn.textContent = '导出外链';
+    btn.textContent = isSemrushBacklinksPage() ? '提取反链' : '导出外链';
     btn.setAttribute('data-action', 'analyze-backlinks');
     btn.setAttribute('data-testid', 'analyze-backlinks');
-    btn.title = '导出当前页面外链 CSV';
+    btn.title = isSemrushBacklinksPage() ? '提取 SEMrush 反链候选并送去批量处理' : '导出当前页面外链 CSV';
     btn.style.position = 'fixed';
     btn.style.left = '18px';
     btn.style.bottom = '86px';
@@ -3774,7 +6333,13 @@
     btn.addEventListener('mouseleave', () => {
       btn.style.background = 'rgba(15,23,42,0.94)';
     });
-    btn.addEventListener('click', exportPageOutlinksCsv);
+    btn.addEventListener('click', () => {
+      if (isSemrushBacklinksPage()) {
+        showSemrushBacklinksPanel();
+        return;
+      }
+      exportPageOutlinksCsv();
+    });
 
     (document.body || document.documentElement).appendChild(btn);
     console.log('[AutoComment] 独立导出外链浮窗按钮已注入');
@@ -3794,6 +6359,15 @@
       // 批量处理模式：收到任务后自动执行评论流程（改为 async，等待执行结果再响应）
       if (message && message.type === 'BATCH_HANDLE') {
         console.log('[content] 收到 BATCH_HANDLE >>>', { batchId: message.batchId, urlIndex: message.urlIndex, url: message.url, time: new Date().toISOString() });
+        if (window.top === window && hasBloggerCommentIframe()) {
+          setBatchContext(message.batchId, message.urlIndex, message.url);
+          _sendResponse({ ok: true, handedOffTo: 'blogger_iframe', urlIndex: message.urlIndex });
+          console.log('[content] 顶层页面检测到 Blogger 评论 iframe，交给 iframe 内脚本处理');
+          return;
+        }
+        if (window.top !== window && !isBloggerCommentFrame()) {
+          return;
+        }
         const taskKey = getBatchTaskKey(message.batchId, message.urlIndex);
         if (runningBatchTaskKey === taskKey) {
           console.warn('[content] 同一批处理任务正在执行，忽略重复 BATCH_HANDLE:', taskKey);
@@ -3872,6 +6446,31 @@
     }, 700);
   }
 
+  async function reportSkippedAndClose(batchId, urlIndex, url, aiContent, errorMessage) {
+    const reason = errorMessage || 'skipped';
+    console.log('[content] 上报 skipped 并关闭网页:', { batchId, urlIndex, url, reason });
+    await writePendingResult(batchId, urlIndex, url, 'skipped', aiContent || null, reason);
+    sendBeaconReport(batchId, urlIndex, 'skipped', aiContent || null, reason);
+
+    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+      await new Promise((resolve) => {
+        chrome.runtime.sendMessage({
+          type: 'BATCH_HANDLE_CONFIRM',
+          batchId,
+          urlIndex,
+          url: url || '',
+          aiContent: aiContent || '',
+          result: 'skipped',
+          errorMessage: reason
+        }).then(resolve).catch(resolve);
+      });
+    }
+
+    setTimeout(() => {
+      window.close();
+    }, 500);
+  }
+
   async function handleBatchTask(batchId, urlIndex, url, originalIndex) {
     console.log('[content] handleBatchTask 开始 >>>', { batchId, urlIndex, url, time: new Date().toISOString() });
     let aiGenerated = false; // 标记AI是否已生成（用于失败时补偿）
@@ -3890,6 +6489,11 @@
         return;
       }
       console.log('[content] 2/6 检查是否已处理过...');
+      const cloudflarePageCheck = detectCloudflareChallenge();
+      if (cloudflarePageCheck.found) {
+        await reportSkippedAndClose(batchId, urlIndex, url, null, CLOUDFLARE_CHALLENGE_MESSAGE);
+        return;
+      }
       const existingResult = await checkExistingBatchResult(batchId, url, urlIndex);
       if (existingResult) {
         console.log('[content] 该URL已处理过，跳过AI生成，直接上报:', existingResult);
@@ -3936,20 +6540,28 @@
         form = findCommentForm();
         ta = findLikelyCommentTextarea({ allowGenericFallback: true });
       }
+      if (!form && !ta && window.top === window && hasBloggerCommentIframe()) {
+        console.log('[content] Blogger 评论 iframe 已出现，当前顶层页交由 iframe 内脚本继续处理');
+        return;
+      }
       if (!form || !ta) {
         console.log('[content] 常规批处理找框未完成，切换到手动按钮同款找框逻辑...');
         const manualTargets = await findCommentTargetsForBatchUsingManualFlow(12000);
         form = manualTargets.form;
         ta = manualTargets.textarea;
       }
-      // 关键：确认找到评论框后再生成 AI 文案，避免浪费积分
+      // 关键：确认找到评论框后再生成 AI 文案，避免无意义调用
       if (!form || !ta) {
         console.log('[content] 未找到评论框，跳过AI生成，结束任务');
         throw new Error('__NO_COMMENT_BOX__');
       }
       const manualCheckBeforeAi = detectManualRequiredChallenge(form);
       if (manualCheckBeforeAi.found) {
-        await reportManualRequiredAndClose(batchId, urlIndex, url, null);
+        if (manualCheckBeforeAi.message === CLOUDFLARE_CHALLENGE_MESSAGE) {
+          await reportSkippedAndClose(batchId, urlIndex, url, null, CLOUDFLARE_CHALLENGE_MESSAGE);
+        } else {
+          await reportManualRequiredAndClose(batchId, urlIndex, url, null);
+        }
         return;
       }
       let aiContent = await getCachedPromotionCopy() || lastGeneratedPromotionCopy;
@@ -3961,7 +6573,7 @@
         aiContent = await generatePromotionCopyWithQwen();
         if (!aiContent) {
           aiGenerated = false;
-          console.log('[content] AI文案命中黑名单，已由后端退回积分，跳过当前URL');
+          console.log('[content] AI 文案命中黑名单，跳过当前 URL');
           await writePendingResult(batchId, urlIndex, url, 'skipped', null, 'blocked_keyword');
           await reportBatchResult(batchId, urlIndex, 'skipped', null, 'blocked_keyword', url);
           return;
@@ -4003,7 +6615,11 @@
 
       const manualCheckBeforeSubmit = detectManualRequiredChallenge(form);
       if (manualCheckBeforeSubmit.found) {
-        await reportManualRequiredAndClose(batchId, urlIndex, url, aiContent);
+        if (manualCheckBeforeSubmit.message === CLOUDFLARE_CHALLENGE_MESSAGE) {
+          await reportSkippedAndClose(batchId, urlIndex, url, aiContent, CLOUDFLARE_CHALLENGE_MESSAGE);
+        } else {
+          await reportManualRequiredAndClose(batchId, urlIndex, url, aiContent);
+        }
         return;
       }
 
@@ -4068,31 +6684,8 @@
       console.warn('[content] handleBatchTask 捕获错误:', err.message);
       clearBatchSubmitContext();
 
-      // AI已生成但失败，尝试补偿积分
       if (aiGenerated) {
-        const userId = await getUserId();
-        if (userId) {
-          try {
-            const refundRes = await fetch('https://jieyunsang.cn/api/refund-points', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                userId,
-                batchId,
-                url,
-                reason: err.message || 'AI生成后提交失败'
-              })
-            });
-            const refundData = await refundRes.json();
-            if (refundData.success) {
-              console.log('[content] 积分补偿成功: +' + refundData.refundedPoints + ', 剩余: ' + refundData.remainingPoints);
-            } else {
-              console.warn('[content] 积分补偿失败:', refundData.error);
-            }
-          } catch (refundErr) {
-            console.error('[content] 调用积分补偿接口失败:', refundErr);
-          }
-        }
+        console.warn('[content] AI 文案已生成，但后续提交失败。本地模式不会执行积分补偿逻辑。');
       }
 
       // 特殊错误：未找到评论框
@@ -4232,6 +6825,7 @@
   }
 
   const MANUAL_REQUIRED_MESSAGE = '检测到验证码/反垃圾验证，请手动填写后提交';
+  const CLOUDFLARE_CHALLENGE_MESSAGE = 'cloudflare_challenge';
   const MANUAL_REQUIRED_KEYWORDS = [
     'captcha',
     'aiowps-captcha',
@@ -4267,10 +6861,51 @@
     'iframe[title*="reCAPTCHA"]',
     'iframe[title*="captcha"]'
   ];
+  const CLOUDFLARE_WIDGET_SELECTORS = [
+    '.cf-turnstile',
+    '[name="cf-turnstile-response"]',
+    'iframe[src*="challenges.cloudflare.com"]',
+    '#challenge-running',
+    '#cf-challenge-running',
+    '.cf-challenge',
+    '#cf-wrapper'
+  ];
+  const CLOUDFLARE_PAGE_KEYWORDS = [
+    'just a moment',
+    'checking your browser before accessing',
+    'verify you are human',
+    'attention required',
+    'performance & security by cloudflare',
+    'ray id'
+  ];
+
+  function detectCloudflareChallenge(root) {
+    const scope = root || document;
+    for (const selector of CLOUDFLARE_WIDGET_SELECTORS) {
+      try {
+        const node = scope.querySelector(selector);
+        if (node) return { found: true, node, message: CLOUDFLARE_CHALLENGE_MESSAGE };
+      } catch (_) {}
+    }
+
+    const title = String(document.title || '').toLowerCase();
+    const bodyText = String(document.body ? document.body.innerText : '').toLowerCase();
+    const joined = `${title} ${bodyText}`;
+    if (CLOUDFLARE_PAGE_KEYWORDS.some((keyword) => joined.includes(keyword))) {
+      return { found: true, node: null, message: CLOUDFLARE_CHALLENGE_MESSAGE };
+    }
+
+    return { found: false };
+  }
 
   function detectManualRequiredChallenge(form) {
     const targetForm = form || findCommentForm();
     if (!targetForm) return { found: false };
+
+    const cloudflareCheck = detectCloudflareChallenge(targetForm);
+    if (cloudflareCheck.found) {
+      return { found: true, field: cloudflareCheck.node || null, message: CLOUDFLARE_CHALLENGE_MESSAGE };
+    }
 
     const widget = findManualRequiredWidget(targetForm);
     if (widget) {
@@ -4462,15 +7097,20 @@
    * 用 navigator.sendBeacon 发后台（不受页面刷新影响，在 beforeunload 之前一定发出）
    */
   function sendBeaconReport(batchId, urlIndex, result, aiContent, errorMessage) {
-    const payload = JSON.stringify({ urlIndex, result, aiContent, errorMessage });
-    const url = `https://jieyunsang.cn/api/batch/${encodeURIComponent(batchId)}/report`;
     try {
-      if (navigator.sendBeacon) {
-        const sent = navigator.sendBeacon(url, payload);
-        console.log('[AutoComment] sendBeacon →', sent ? '已入队' : '同步失败');
+      if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+        chrome.runtime.sendMessage({
+          type: 'BATCH_REPORT_RESULT',
+          batchId,
+          urlIndex,
+          result,
+          aiContent,
+          errorMessage,
+          url: window.location.href || ''
+        }).catch(() => {});
       }
     } catch (e) {
-      console.warn('[AutoComment] sendBeacon 失败:', e);
+      console.warn('[AutoComment] 本地批量结果写入失败:', e);
     }
   }
   async function reportBatchResult(batchId, urlIndex, result, aiContent, errorMessage, pageUrl) {

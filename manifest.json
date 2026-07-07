@@ -1,30 +1,29 @@
 {
   "manifest_version": 3,
   "name": "Auto Register Filler",
-  "version": "1.5.1",
-  "description": "自动填充注册表单，并为当前网站生成推广文案。",
+  "version": "2.0.0",
+  "description": "自动填写注册/评论表单，并基于当前页面生成推广评论文案。",
   "permissions": [
     "activeTab",
     "storage"
   ],
   "host_permissions": [
-    "https://dashscope.aliyuncs.com/*",
-    "https://*.vercel.app/*",
-    "https://jieyunsang.cn/*"
+    "https://ark.cn-beijing.volces.com/*"
   ],
   "background": {
     "service_worker": "background.js",
     "type": "module"
   },
   "action": {
-    "default_title": "Auto Register Filler - 网站自动填表与推广文案助手"
+    "default_title": "Auto Register Filler - 本地 AI 自动填表与评论助手"
   },
   "options_page": "options.html",
   "content_scripts": [
     {
       "matches": ["<all_urls>"],
       "js": ["illegal-site-filter.js", "content.js"],
-      "run_at": "document_idle"
+      "run_at": "document_idle",
+      "all_frames": true
     }
   ]
 }

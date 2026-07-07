@@ -1,20 +1,17 @@
 // 批量外链评论自动化 - 扩展端核心逻辑（本地批次管理）
 
 // ==================== 配置 ====================
-const API_BASE = 'https://jieyunsang.cn/api';
-const BLOG_RUN_STATS_ENDPOINT = `${API_BASE}/blog-run-stats`;
-const POLL_INTERVAL = 3000;
 const TIMEOUT_CHECK_INTERVAL = 5000;
 const TIMEOUT_STORAGE_KEY = 'batch_timeout_seconds';
+const DOMAIN_HEALTH_STORAGE_KEY = 'batch_domain_health';
+const DOMAIN_AUTO_SKIP_FAILURE_THRESHOLD = 3;
 
 // ==================== 状态 ====================
 let batchId = null;
-let userId = null;
 let parsedUrls = [];                // [{originalIndex, url}]
 let status = 'idle';                // idle | running | completed
 let activeTabCount = 0;
 let currentIndex = 0;               // 当前处理到的索引（本地管理）
-let initialPoints = 0;
 
 // 实时计数
 let totalCount = 0;
@@ -39,12 +36,108 @@ let activeTabsByIndex = new Map();  // urlIndex -> { urlIndex, startTime }
 // 定时器
 let timeoutCheckTimer = null;
 let timeoutSeconds = 60;
+let domainHealthCache = {};
 
 // 标签打开锁（防止并发）
 let isOpeningTab = false;
 
 // 等待确认的标签页: tabId -> { urlIndex }
 let tabsPendingConfirm = new Map();
+function getBrowserBlockedReason(tab) {
+  const url = String(tab?.url || '').toLowerCase();
+  const title = String(tab?.title || '').toLowerCase();
+
+  if (url.startsWith('chrome-error://chromewebdata/')) {
+    return '浏览器拦截页：证书或隐私错误，扩展无法进入页面';
+  }
+
+  const blockedTitleKeywords = [
+    'your connection is not private',
+    'privacy error',
+    'net::err_cert',
+    'certificate',
+    '证书',
+    '隐私错误'
+  ];
+
+  if (blockedTitleKeywords.some((keyword) => title.includes(keyword))) {
+    return '浏览器拦截页：证书或隐私错误，扩展无法进入页面';
+  }
+
+  return '';
+}
+
+function normalizeDomain(domain) {
+  return String(domain || '').trim().toLowerCase().replace(/^www\./, '');
+}
+
+function getDomainKeyFromItem(item) {
+  const fromUrl = normalizeDomain(extractDomain(item && item.url));
+  if (fromUrl) return fromUrl;
+  return normalizeDomain(item && item.sourceDomain);
+}
+
+async function loadDomainHealthCache() {
+  const data = await new Promise((resolve) => {
+    chrome.storage.local.get([DOMAIN_HEALTH_STORAGE_KEY], resolve);
+  });
+  const raw = data && typeof data[DOMAIN_HEALTH_STORAGE_KEY] === 'object'
+    ? data[DOMAIN_HEALTH_STORAGE_KEY]
+    : {};
+  domainHealthCache = raw && !Array.isArray(raw) ? raw : {};
+}
+
+function saveDomainHealthCache() {
+  chrome.storage.local.set({
+    [DOMAIN_HEALTH_STORAGE_KEY]: domainHealthCache
+  });
+}
+
+function shouldAutoSkipDomain(item) {
+  const domain = getDomainKeyFromItem(item);
+  if (!domain) return false;
+  const record = domainHealthCache[domain];
+  return !!(record && record.autoSkip && record.consecutiveFailures >= DOMAIN_AUTO_SKIP_FAILURE_THRESHOLD);
+}
+
+function updateDomainHealthForResult(item, result, errorMessage) {
+  const domain = getDomainKeyFromItem(item);
+  if (!domain) return;
+
+  const current = domainHealthCache[domain] && typeof domainHealthCache[domain] === 'object'
+    ? domainHealthCache[domain]
+    : {};
+  const next = {
+    domain,
+    consecutiveFailures: Number(current.consecutiveFailures || 0),
+    autoSkip: !!current.autoSkip,
+    updatedAt: Date.now(),
+    lastResult: result,
+    lastErrorMessage: errorMessage || ''
+  };
+
+  if (result === 'success') {
+    next.consecutiveFailures = 0;
+    next.autoSkip = false;
+  } else if (result === 'fail' || result === 'no_comment_box' || result === 'manual_required') {
+    next.consecutiveFailures += 1;
+    if (next.consecutiveFailures >= DOMAIN_AUTO_SKIP_FAILURE_THRESHOLD) {
+      next.autoSkip = true;
+    }
+  } else if (result === 'skipped' && errorMessage === 'cloudflare_challenge') {
+    next.consecutiveFailures += 1;
+    if (next.consecutiveFailures >= DOMAIN_AUTO_SKIP_FAILURE_THRESHOLD) {
+      next.autoSkip = true;
+    }
+  } else if (result === 'skipped' && errorMessage === 'domain_auto_skipped') {
+    next.autoSkip = true;
+  } else {
+    return;
+  }
+
+  domainHealthCache[domain] = next;
+  saveDomainHealthCache();
+}
 // 需要收到 BATCH_CONFIRMED 才关闭的标签页
 let tabsWaitingClose = new Set();
 // 已跳过（已存在评论）的 urlIndex 记录
@@ -102,6 +195,7 @@ const batchAutoSubmit = document.getElementById('batchAutoSubmit');
 // ==================== 批量任务设置存储键 ====================
 const BATCH_SETTINGS_KEY = 'batch_task_settings';
 const BATCH_URLS_KEY = 'batch_task_urls';
+const PREPARED_BATCH_IMPORT_KEY = 'prepared_batch_import';
 
 // 全局勾选框设置的 storage.sync 键
 const BATCH_CHECKBOX_SETTINGS_KEY = 'batch_checkbox_settings';
@@ -141,40 +235,13 @@ async function saveBatchCheckboxSettings() {
 document.addEventListener('DOMContentLoaded', init);
 
 async function init() {
-  await loadUserId();
-  await loadPoints();
   await loadTimeoutSetting();
   await loadBatchCheckboxSettings(); // 全局记忆的勾选框设置
   bindEvents();
-
+  if (pointsBalance) pointsBalance.textContent = '本地模式';
+  if (pointsHint) pointsHint.textContent = '不再校验积分，也不会请求远程统计接口';
+  await loadPreparedBatchImport();
   updateUI();
-}
-
-async function loadUserId() {
-  return new Promise((resolve) => {
-    chrome.storage.sync.get(['auto_comment_user_id'], (data) => {
-      userId = data.auto_comment_user_id || '';
-      resolve();
-    });
-  });
-}
-
-async function loadPoints() {
-  if (!userId) {
-    pointsBalance.textContent = '—';
-    return;
-  }
-  try {
-    const resp = await fetch(`${API_BASE}/get-points?userId=${encodeURIComponent(userId)}`);
-    const json = await resp.json();
-    if (json.success && json.points !== undefined) {
-      pointsBalance.textContent = json.points;
-    } else {
-      pointsBalance.textContent = '0';
-    }
-  } catch (e) {
-    pointsBalance.textContent = '—';
-  }
 }
 
 async function loadTimeoutSetting() {
@@ -463,6 +530,115 @@ function parseCSVLine(line) {
   return result;
 }
 
+async function loadPreparedBatchImport() {
+  const params = new URLSearchParams(window.location.search);
+  const shouldAutoStart = params.get('autostart') === '1';
+
+  const data = await new Promise((resolve) => {
+    chrome.storage.local.get([PREPARED_BATCH_IMPORT_KEY], resolve);
+  });
+  const prepared = data[PREPARED_BATCH_IMPORT_KEY];
+
+  if (!prepared || !Array.isArray(prepared.items) || prepared.items.length === 0) {
+    return false;
+  }
+
+  applyPreparedBatchImport(prepared);
+  chrome.storage.local.remove([PREPARED_BATCH_IMPORT_KEY], () => {});
+
+  if (shouldAutoStart && parsedUrls.length > 0) {
+    setTimeout(() => {
+      if (status === 'idle' && parsedUrls.length > 0) {
+        startBatch();
+      }
+    }, 150);
+  }
+
+  return true;
+}
+
+function applyPreparedBatchImport(prepared) {
+  resetFile();
+
+  const items = Array.isArray(prepared.items) ? prepared.items : [];
+  let validCount = 0;
+  let invalidCount = 0;
+  let illegalCount = 0;
+  parsedUrls = [];
+  urlPreviewBody.innerHTML = '';
+
+  for (const item of items) {
+    let url = String(item?.url || '').trim();
+    const sourceDomain = String(item?.sourceDomain || '').trim();
+
+    if (!url) {
+      invalidCount++;
+      continue;
+    }
+
+    if (!/^https?:\/\//i.test(url)) {
+      url = 'https://' + url;
+    }
+
+    if (!isValidUrl(url)) {
+      invalidCount++;
+      continue;
+    }
+
+    const illegalCheck = evaluateIllegalSiteForBatchItem(url, sourceDomain);
+    if (illegalCheck.blocked) {
+      illegalCount++;
+    }
+
+    const originalRow = Array.isArray(item?.originalRow) && item.originalRow.length > 0
+      ? item.originalRow
+      : ['', url, sourceDomain, String(item?.targetDomain || '').trim(), String(item?.type || 'blog').trim() || 'blog', ''];
+
+    parsedUrls.push({
+      originalIndex: parsedUrls.length,
+      url,
+      sourceDomain,
+      illegalCheck: illegalCheck.blocked ? illegalCheck : null,
+      originalRow
+    });
+    validCount++;
+
+    const tr = document.createElement('tr');
+    tr.dataset.url = url;
+    if (illegalCheck.blocked) {
+      tr.classList.add('illegal');
+      tr.title = getIllegalSiteBlockMessage(illegalCheck);
+    }
+    tr.innerHTML = `<td>${parsedUrls.length}</td><td>${escapeHtml(sourceDomain || url)}</td><td>${escapeHtml(url)}</td>`;
+    urlPreviewBody.appendChild(tr);
+  }
+
+  const seenUrls = new Set();
+  let duplicateCount = 0;
+  urlPreviewBody.querySelectorAll('tr').forEach((tr) => {
+    const url = tr.dataset.url;
+    if (seenUrls.has(url)) {
+      tr.classList.add('duplicate');
+      duplicateCount++;
+    }
+    seenUrls.add(url);
+  });
+
+  urlPreview.classList.add('visible');
+  fileName.textContent = prepared.fileName || 'SEMrush 提取结果';
+  fileInfo.classList.add('visible');
+  uploadZone.classList.add('has-file');
+  fileCount.textContent = `共 ${validCount} 条 URL`;
+  if (invalidCount > 0) fileCount.textContent += `（跳过 ${invalidCount} 条无效）`;
+  if (illegalCount > 0) fileCount.textContent += `（非法拦截 ${illegalCount} 条）`;
+  if (duplicateCount > 0) {
+    fileCount.textContent += `（发现 ${duplicateCount} 条重复）`;
+    document.getElementById('duplicateCount').textContent = `⚠️ ${duplicateCount} 条重复`;
+  }
+  updateCostHint(Math.max(0, validCount - illegalCount));
+  startBtn.disabled = validCount === 0;
+}
+
 function resetFile() {
   fileInput.value = '';
   fileInfo.classList.remove('visible');
@@ -480,20 +656,18 @@ function updateCostHint(count) {
   if (count === 0) {
     costHint.textContent = '';
   } else {
-    costHint.textContent = `本次预计消耗 ${count} 条积分`;
+    costHint.textContent = `本次预计处理 ${count} 个页面`;
   }
 }
 
 // ==================== 批量处理核心 ====================
 async function startBatch() {
-  if (!userId) {
-    alert('请先在设置页面中配置用户 ID');
-    return;
-  }
   if (parsedUrls.length === 0) {
     alert('请先上传有效的 CSV 文件');
     return;
   }
+
+  await loadDomainHealthCache();
 
   await new Promise((resolve) => {
     chrome.storage.local.remove(['batchCtx', 'batchSubmitCtx'], resolve);
@@ -502,7 +676,6 @@ async function startBatch() {
   // 保存批量任务设置和 URL 列表到 storage.local，供 content.js 读取
   await saveBatchTaskSettings();
 
-  initialPoints = parseInt(pointsBalance.textContent || '0', 10);
   batchId = generateUUID();
   totalCount = parsedUrls.length;
   successCount = 0;
@@ -691,6 +864,18 @@ async function openNextTab() {
     return;
   }
 
+  if (shouldAutoSkipDomain(item)) {
+    const domain = getDomainKeyFromItem(item);
+    console.warn('[batch] 域名已命中自动跳过规则，直接跳过当前 URL:', { urlIndex, url, domain });
+    handleTabResult(urlIndex, 'skipped', null, 'domain_auto_skipped', 0);
+    if (status === 'running' && currentIndex < totalCount) {
+      setTimeout(openNextTabSync, 0);
+    } else if (status === 'running' && activeTabCount === 0) {
+      checkAllCompleted();
+    }
+    return;
+  }
+
   try {
     chrome.tabs.create({ url, active: true }, (tab) => {
       activeTabCount++;
@@ -747,6 +932,27 @@ async function openNextTab() {
           return;
         }
         if (retries > 20) {
+          chrome.tabs.get(tabId, (currentTab) => {
+            const blockedReason = getBrowserBlockedReason(currentTab);
+            const failReason = blockedReason || '页面未完成加载或浏览器拦截，content script 无法注入';
+            if (!localResults.some((r) => r.originalIndex === urlIndex)) {
+              handleTabResult(urlIndex, 'fail', null, failReason);
+            }
+            if (activeTabs.has(tabId)) {
+              activeTabs.delete(tabId);
+              activeTabsByIndex.delete(urlIndex);
+              activeTabCount = Math.max(0, activeTabCount - 1);
+            }
+            try {
+              chrome.tabs.remove(tabId);
+            } catch (_) {}
+            updateStatsUI();
+            if (status === 'running' && currentIndex < totalCount) {
+              openNextTabSync();
+            } else if (status === 'running' && activeTabCount === 0) {
+              checkAllCompleted();
+            }
+          });
           console.warn('[batch] content.js 就绪超时，放弃发送, tabId:', tabId);
           return;
         }
@@ -830,8 +1036,7 @@ function handleTabResult(urlIndex, result, aiContent, errorMessage, forcedElapse
   };
 
   localResults.push(resultEntry);
-
-  reportBlogRunStatsIfNeeded(item, result);
+  updateDomainHealthForResult(item, result, errorMessage);
 
   if (result === 'success') {
     successCount++;
@@ -876,72 +1081,6 @@ function handleTabResult(urlIndex, result, aiContent, errorMessage, forcedElapse
     shouldComplete: processedCount >= totalCount
   });
   checkAllCompleted(options);
-}
-
-function reportBlogRunStatsIfNeeded(item, result) {
-  if (result !== 'success' && result !== 'manual_required') return;
-
-  const payload = buildBlogRunStatsPayload(item, result);
-  if (!payload.urlDomain) return;
-
-  try {
-    fetch(BLOG_RUN_STATS_ENDPOINT, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      keepalive: true
-    }).then((response) => {
-      if (!response.ok) {
-        console.warn('[batch] blog-run-stats 上报失败:', response.status, payload);
-      }
-    }).catch((error) => {
-      console.warn('[batch] blog-run-stats 上报异常:', error, payload);
-    });
-  } catch (error) {
-    console.warn('[batch] blog-run-stats 上报启动失败:', error, payload);
-  }
-}
-
-function buildBlogRunStatsPayload(item, result) {
-  const row = Array.isArray(item && item.originalRow) ? item.originalRow : [];
-  const originalUrl = (item && item.url) || normalizeUrlForStats(row[1]);
-  const urlDomain = normalizeDomainForStats(row[2] || (item && item.sourceDomain) || extractDomain(originalUrl));
-  const targetDomain = normalizeDomainForStats(row[3]);
-
-  return {
-    pageAs: normalizeStatValue(row[0]),
-    originalUrl,
-    urlDomain,
-    targetDomain,
-    type: normalizeStatValue(row[4]),
-    externalLinkCount: parseIntegerForStats(row[5]),
-    validationResult: result === 'success' ? 1 : 2
-  };
-}
-
-function normalizeStatValue(value) {
-  return String(value || '').trim();
-}
-
-function normalizeUrlForStats(value) {
-  const text = normalizeStatValue(value);
-  if (!text) return '';
-  return /^https?:\/\//i.test(text) ? text : `https://${text}`;
-}
-
-function normalizeDomainForStats(value) {
-  const text = normalizeStatValue(value);
-  if (!text) return '';
-  try {
-    return new URL(normalizeUrlForStats(text)).hostname.replace(/^www\./i, '').toLowerCase();
-  } catch (_) {
-    return text.replace(/^www\./i, '').toLowerCase();
-  }
-}
-
-function parseIntegerForStats(value) {
-  const parsed = parseInt(String(value || '').replace(/[^\d-]/g, ''), 10);
-  return Number.isFinite(parsed) ? parsed : 0;
 }
 
 // background 通知：结果已落盘，可以安全关闭标签页了
@@ -1039,21 +1178,6 @@ async function onAllCompleted() {
     try {
       chrome.tabs.remove(tabId, () => {});
     } catch (_) {}
-  }
-
-  // 通过积分差值计算成功/失败数（备用验证）
-  let finalPoints = initialPoints;
-  try {
-    const resp = await fetch(`${API_BASE}/get-points?userId=${encodeURIComponent(userId)}`);
-    const json = await resp.json();
-    if (json.success && json.points !== undefined) {
-      finalPoints = json.points;
-    }
-  } catch (_) {}
-
-  const pointsDiff = initialPoints - finalPoints;
-  if (pointsDiff > 0 && Math.abs(pointsDiff - successCount) > 2) {
-    console.warn(`积分差值(${pointsDiff})与成功数(${successCount})不一致，请以实际结果为准`);
   }
 
   updateStatsUI();
@@ -1273,7 +1397,7 @@ function clearBatch() {
   filterKeyword.value = '';
   setStatus('idle');
   updateUI();
-  chrome.storage.local.remove(['batchLocalResults', BATCH_SETTINGS_KEY, BATCH_URLS_KEY, 'batchCtx', 'batchSubmitCtx']);
+  chrome.storage.local.remove(['batchLocalResults', BATCH_SETTINGS_KEY, BATCH_URLS_KEY, PREPARED_BATCH_IMPORT_KEY, 'batchCtx', 'batchSubmitCtx']);
 }
 
 // ==================== 统计面板 ====================

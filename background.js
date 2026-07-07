@@ -1,16 +1,81 @@
-// 点击扩展图标时，在当前标签页内打开/关闭浮动窗口
-chrome.action.onClicked.addListener((tab) => {
-  // 打开选项页面
+const ARK_API_ENDPOINT = 'https://ark.cn-beijing.volces.com/api/v3/chat/completions';
+const ARK_MODEL_ID = 'deepseek-v4-flash-260425';
+const ARK_API_KEY = '3a4b60e4-f692-4210-b26e-a03c636fc804';
+
+chrome.action.onClicked.addListener(() => {
   chrome.tabs.create({ url: chrome.runtime.getURL('options.html') });
 });
 
-/**
- * 将批量结果写入 storage（本地存储，由 batch.js 轮询读取）
- */
+function extractAiText(data) {
+  if (!data || typeof data !== 'object') return '';
+
+  const firstChoice = Array.isArray(data.choices) ? data.choices[0] : null;
+  const message = firstChoice && firstChoice.message;
+  if (typeof message?.content === 'string') {
+    return message.content.trim();
+  }
+
+  if (Array.isArray(message?.content)) {
+    return message.content
+      .map((item) => (typeof item?.text === 'string' ? item.text : ''))
+      .join('')
+      .trim();
+  }
+
+  if (typeof data.output_text === 'string') {
+    return data.output_text.trim();
+  }
+
+  return '';
+}
+
+async function generatePromotionCopy(payload) {
+  const response = await fetch(ARK_API_ENDPOINT, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${ARK_API_KEY}`
+    },
+    body: JSON.stringify({
+      model: ARK_MODEL_ID,
+      messages: [
+        { role: 'system', content: payload.skillTemplate },
+        { role: 'user', content: payload.userPrompt }
+      ],
+      thinking: {
+        type: 'disabled'
+      }
+    })
+  });
+
+  const rawText = await response.text();
+  let data = null;
+
+  try {
+    data = rawText ? JSON.parse(rawText) : null;
+  } catch (_) {
+    data = null;
+  }
+
+  if (!response.ok) {
+    const errorMessage =
+      data?.error?.message ||
+      data?.message ||
+      rawText ||
+      `请求失败，状态码 ${response.status}`;
+    throw new Error(errorMessage);
+  }
+
+  const text = extractAiText(data);
+  if (!text) {
+    throw new Error('AI 接口返回成功，但没有可用的文案内容。');
+  }
+
+  return text;
+}
+
 async function persistBatchReport(message) {
   const { batchId, urlIndex, url: pageUrl = '', result, aiContent, errorMessage } = message;
-  console.log('[background] persistBatchReport >>>', { batchId, urlIndex, url: pageUrl, result, aiContentLen: aiContent ? aiContent.length : 0, errorMessage, time: new Date().toISOString() });
-
   const data = await chrome.storage.local.get(['batchResults', 'batchReportedUrls']);
   const results = Array.isArray(data.batchResults) ? data.batchResults : [];
   const entry = {
@@ -22,6 +87,7 @@ async function persistBatchReport(message) {
     errorMessage,
     timestamp: Date.now()
   };
+
   const existingIndex = results.findIndex((item) => item.batchId === batchId && item.urlIndex === urlIndex);
   if (existingIndex >= 0) {
     results[existingIndex] = { ...results[existingIndex], ...entry };
@@ -39,13 +105,29 @@ async function persistBatchReport(message) {
   }
 
   await chrome.storage.local.set({ batchResults: results, batchReportedUrls: reported });
-  console.log('[background] persistBatchReport <<< 写入完成, 当前results长度:', results.length, 'time:', new Date().toISOString());
 }
 
-// content.js 确认评论已提交（标签页可能刷新，context 丢失，background 仍活着）
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message && message.type === 'BATCH_HANDLE_CONFIRM') {
-    console.log('[background] 收到 BATCH_HANDLE_CONFIRM >>>', { batchId: message.batchId, urlIndex: message.urlIndex, url: message.url, aiContentLen: message.aiContent ? message.aiContent.length : 0, sender: sender.tab ? sender.tab.id : 'N/A', time: new Date().toISOString() });
+  if (message?.type === 'OPEN_BATCH_PAGE') {
+    const batchUrl = chrome.runtime.getURL(message.autoStart ? 'batch.html?autostart=1' : 'batch.html');
+    chrome.tabs.create({ url: batchUrl }, (tab) => {
+      if (chrome.runtime.lastError) {
+        sendResponse({ ok: false, error: chrome.runtime.lastError.message });
+        return;
+      }
+      sendResponse({ ok: true, tabId: tab?.id || null });
+    });
+    return true;
+  }
+
+  if (message?.type === 'GENERATE_PROMOTION_COPY') {
+    generatePromotionCopy(message.payload || {})
+      .then((text) => sendResponse({ ok: true, text }))
+      .catch((error) => sendResponse({ ok: false, error: error.message || String(error) }));
+    return true;
+  }
+
+  if (message?.type === 'BATCH_HANDLE_CONFIRM') {
     (async () => {
       try {
         await persistBatchReport({
@@ -56,51 +138,34 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           aiContent: message.aiContent || null,
           errorMessage: message.errorMessage || null
         });
-        console.log('[background] persistBatchReport 完成，准备发送 BATCH_CONFIRMED');
 
-        // 关键：先通知 batch.js（popup）落盘已完成，batch.js 等到确认后才关闭标签页
-        // 再转发给 popup（batch.js），确保 batch.js 收到后再关 tab
-        chrome.runtime.sendMessage({
+        await chrome.runtime.sendMessage({
           type: 'BATCH_CONFIRMED',
           urlIndex: message.urlIndex,
           result: message.result || 'success',
           aiContent: message.aiContent || null,
           errorMessage: message.errorMessage || null
-        }).then(() => {
-          console.log('[background] BATCH_CONFIRMED 发送成功');
-        }).catch((e) => {
-          if (e.message && e.message.includes('message channel closed')) {
-            console.log('[background] BATCH_CONFIRMED 发送失败（接收方已关闭），忽略');
-          } else {
-            console.error('[background] BATCH_CONFIRMED 发送失败:', e);
-          }
-        });
+        }).catch(() => {});
 
         sendResponse({ ok: true });
-        console.log('[background] BATCH_HANDLE_CONFIRM <<< sendResponse({ok:true})');
-      } catch (e) {
-        console.error('[background] BATCH_HANDLE_CONFIRM 错误:', e);
-        sendResponse({ ok: false, error: String(e) });
+      } catch (error) {
+        sendResponse({ ok: false, error: String(error) });
       }
     })();
     return true;
   }
-});
 
-// 批量任务结果：content / batch 页 -> background 持久化
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message && message.type === 'BATCH_REPORT_RESULT') {
-    console.log('[background] 收到 BATCH_REPORT_RESULT >>>', { batchId: message.batchId, urlIndex: message.urlIndex, result: message.result, sender: sender.tab ? sender.tab.id : 'N/A', time: new Date().toISOString() });
+  if (message?.type === 'BATCH_REPORT_RESULT') {
     (async () => {
       try {
         await persistBatchReport(message);
-        console.log('[background] BATCH_REPORT_RESULT <<< sendResponse({ok:true})');
         sendResponse({ ok: true });
-      } catch (e) {
-        console.error('[background] BATCH_REPORT_RESULT 错误:', e);
-        sendResponse({ ok: false, error: String(e) });
+      } catch (error) {
+        sendResponse({ ok: false, error: String(error) });
       }
     })();
     return true;
   }
+
+  return false;
 });

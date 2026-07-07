@@ -4,334 +4,258 @@
     <meta charset="UTF-8" />
     <title>Auto Register Filler 设置</title>
     <style>
+      :root {
+        color-scheme: light;
+        --bg: #f3f6fb;
+        --panel: #ffffff;
+        --panel-soft: #eef4ff;
+        --border: #d7e2f0;
+        --text: #18212f;
+        --muted: #5f6f82;
+        --primary: #1d4ed8;
+        --primary-strong: #163ea8;
+        --danger: #c2410c;
+        --success: #0f766e;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
       body {
-        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu,
-          Cantarell, 'Open Sans', 'Helvetica Neue', sans-serif;
         margin: 0;
         padding: 24px;
-        background-color: #f5f5f7;
-        color: #1f1f1f;
+        font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+        background: linear-gradient(180deg, #eef4ff 0%, var(--bg) 100%);
+        color: var(--text);
       }
 
       .container {
-        max-width: 640px;
+        max-width: 760px;
         margin: 0 auto;
-        background: #ffffff;
-        border-radius: 12px;
-        box-shadow: 0 10px 30px rgba(15, 23, 42, 0.08);
-        padding: 24px 28px 28px;
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 20px;
+        box-shadow: 0 18px 50px rgba(15, 23, 42, 0.08);
+        padding: 28px;
       }
 
       h1 {
-        font-size: 20px;
-        margin: 0 0 4px;
+        margin: 0;
+        font-size: 26px;
       }
 
       .subtitle {
+        margin-top: 8px;
+        color: var(--muted);
+        font-size: 14px;
+        line-height: 1.6;
+      }
+
+      .section {
+        margin-top: 24px;
+        padding: 18px;
+        border-radius: 16px;
+        border: 1px solid var(--border);
+        background: #fff;
+      }
+
+      .section.ai {
+        background: linear-gradient(180deg, #f8fbff 0%, var(--panel-soft) 100%);
+      }
+
+      .section-title {
+        margin: 0 0 6px;
+        font-size: 16px;
+        font-weight: 700;
+      }
+
+      .section-desc {
+        margin: 0 0 14px;
+        color: var(--muted);
         font-size: 13px;
-        color: #6b7280;
-        margin-bottom: 20px;
+        line-height: 1.6;
       }
 
       label {
         display: block;
+        margin-bottom: 6px;
         font-size: 13px;
         font-weight: 600;
-        margin-bottom: 6px;
-        color: #374151;
       }
 
-      input[type='password'],
-      input[type='text'],
-      input[type='url'],
-      input[type='email'] {
-        width: 100%;
-        padding: 10px 12px;
-        border-radius: 8px;
-        border: 1px solid #d1d5db;
-        font-size: 13px;
-        box-sizing: border-box;
-        outline: none;
-        transition: border-color 0.15s ease, box-shadow 0.15s ease;
-      }
-
-      input[type='password']:focus,
-      input[type='text']:focus,
-      input[type='url']:focus,
-      input[type='email']:focus {
-        border-color: #2563eb;
-        box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.15);
-      }
-
+      input,
       textarea {
-        transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
-      }
-
-      .required-field {
+        width: 100%;
+        border: 1px solid #c7d3e3;
+        border-radius: 10px;
+        padding: 10px 12px;
+        font-size: 13px;
+        color: var(--text);
         background: #fff;
       }
 
-      .required-field:focus {
-        border-color: #2563eb;
-        box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.15);
-      }
-
-      .required-field.is-invalid {
-        border-color: #dc2626 !important;
-        box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.2) !important;
-      }
-
-      .required-hint {
-        margin-top: 6px;
-        color: #dc2626;
-        font-size: 12px;
-        font-weight: 600;
-        display: none;
-      }
-
-      .required-field.is-invalid + .required-hint {
-        display: block;
-      }
-
-      .hint {
-        font-size: 12px;
-        color: #6b7280;
-        margin-top: 6px;
+      textarea {
+        min-height: 92px;
+        resize: vertical;
         line-height: 1.5;
       }
 
-      .row {
+      input:focus,
+      textarea:focus {
+        outline: none;
+        border-color: var(--primary);
+        box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.12);
+      }
+
+      .grid {
+        display: grid;
+        gap: 14px;
+      }
+
+      .grid.two {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .hint {
+        margin-top: 6px;
+        color: var(--muted);
+        font-size: 12px;
+        line-height: 1.5;
+      }
+
+      .required {
+        color: var(--danger);
+      }
+
+      .actions {
+        margin-top: 20px;
         display: flex;
+        gap: 10px;
+        flex-wrap: wrap;
         align-items: center;
-        margin-top: 10px;
-        gap: 8px;
       }
 
       .btn {
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        padding: 8px 14px;
-        border-radius: 999px;
         border: none;
-        cursor: pointer;
+        border-radius: 999px;
+        padding: 10px 16px;
         font-size: 13px;
-        font-weight: 500;
-        transition: background-color 0.15s ease, box-shadow 0.15s ease, transform 0.05s ease;
+        font-weight: 600;
+        cursor: pointer;
       }
 
       .btn-primary {
-        background: linear-gradient(135deg, #2563eb, #1d4ed8);
-        color: #ffffff;
-        box-shadow: 0 8px 18px rgba(37, 99, 235, 0.25);
-      }
-
-      .btn-primary:hover {
-        background: linear-gradient(135deg, #1d4ed8, #1e40af);
-        transform: translateY(-0.5px);
-        box-shadow: 0 10px 24px rgba(37, 99, 235, 0.32);
+        background: linear-gradient(135deg, var(--primary), var(--primary-strong));
+        color: #fff;
       }
 
       .btn-secondary {
-        background: #f3f4f6;
-        color: #374151;
-        border: 1px solid #e5e7eb;
-      }
-
-      .btn-secondary:hover {
-        background: #e5e7eb;
+        background: #eef2f7;
+        color: #304256;
+        border: 1px solid #d6e0ec;
       }
 
       .status {
         font-size: 12px;
-        color: #059669;
-        opacity: 0;
-        transition: opacity 0.15s ease;
-      }
-
-      .status.visible {
-        opacity: 1;
-      }
-
-      .danger {
-        color: #dc2626;
+        color: var(--success);
+        min-height: 18px;
       }
 
       .footer {
-        margin-top: 22px;
-        font-size: 11px;
-        color: #9ca3af;
+        margin-top: 14px;
+        color: var(--muted);
+        font-size: 12px;
+        line-height: 1.6;
       }
 
+      .link-card {
+        margin-top: 22px;
+        padding: 16px 18px;
+        border-radius: 14px;
+        border: 1px solid var(--border);
+        background: #f8fbff;
+      }
+
+      @media (max-width: 720px) {
+        body {
+          padding: 12px;
+        }
+
+        .container {
+          padding: 18px;
+          border-radius: 16px;
+        }
+
+        .grid.two {
+          grid-template-columns: 1fr;
+        }
+      }
     </style>
   </head>
   <body>
     <div class="container">
-      <h1>Auto Register Filler 设置</h1>
+      <h1>Auto Register Filler</h1>
       <div class="subtitle">
-        在这里配置 AI 文案生成所需的网站信息、自动填表信息和积分账户。
+        本地模式。插件不再依赖原项目的积分、支付或线上后端，你只需要填写自己的站点信息和自动填表信息即可直接使用。
       </div>
 
-      <!-- 用户ID区域 -->
-      <div style="margin-bottom: 20px; padding: 14px 16px; background: #eff6ff; border-radius: 10px; border: 1px solid #bfdbfe;">
-        <label for="userId">用户 ID（线下分配）</label>
-        <div style="display: flex; gap: 8px; align-items: center; margin-top: 6px;">
-          <input
-            type="text"
-            id="userId"
-            placeholder="请输入管理员分配的用户 ID，例如：user_xxx"
-            style="flex: 1;"
-            autocomplete="off"
-          />
-          <button id="savePointsBtn" class="btn btn-primary">保存并刷新积分</button>
-          <span id="pointsStatus" class="status">已保存</span>
+      <div class="section">
+        <div class="section-title">推广站点信息</div>
+        <div class="section-desc">
+          这些内容会被拼进提示词，用来让 AI 生成与你站点相关的评论文案。
         </div>
-        <div class="hint" style="margin-top: 8px;">
-          - 用户 ID 由管理员线下分配，用于关联你的积分账户。
-        </div>
-        <div style="margin-top: 10px; display: flex; align-items: center; gap: 10px;">
-          <span style="font-size: 12px; color: #374151; font-weight: 600;">积分余额：</span>
-          <span id="pointsBalance" style="font-size: 16px; font-weight: 700; color: #1d4ed8;">—</span>
-          <span style="font-size: 12px; color: #6b7280;">积分</span>
-        </div>
-        <div style="margin-top: 12px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-          <button id="openPaymentBtn" class="btn btn-primary" style="padding: 8px 18px; font-size: 13px;">
-            购买 CSV
-          </button>
-          <span style="font-size: 12px; color: #6b7280;">支持购买按日期范围导出的博客列表 CSV。</span>
-        </div>
-        <div style="margin-top: 12px; padding: 10px 12px; background: #ffffff; border-radius: 8px; border: 1px solid #dbeafe;">
-          <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
-            <span style="font-size: 12px; color: #374151; font-weight: 600;">购买状态：</span>
-            <span id="purchaseStatus" style="font-size: 13px; color: #1d4ed8; font-weight: 700;">未购买</span>
+        <div class="grid">
+          <div>
+            <label for="websiteUrl">你的网站链接 <span class="required">*</span></label>
+            <input id="websiteUrl" type="url" placeholder="https://example.com" autocomplete="off" />
           </div>
-          <div id="purchasePlan" style="display: none; margin-top: 6px; font-size: 12px; color: #6b7280;"></div>
-          <div id="purchaseOrderNo" style="display: none; margin-top: 4px; font-size: 12px; color: #6b7280; word-break: break-all;"></div>
-          <div id="purchaseUpdatedAt" style="display: none; margin-top: 4px; font-size: 12px; color: #6b7280;"></div>
-        </div>
-      </div>
-
-      <div style="margin-top: 20px">
-        <label>自动填表的信息</label>
-        <div class="hint">
-          - 这里配置的内容会用于评论表单中的 Website / URL / Name / Email 等信息
-        </div>
-        <div style="margin-top: 10px">
-          <label for="websiteUrl" class="required-label" style="font-weight: 500; font-size: 12px">你的网站链接</label>
-          <input
-            type="url"
-            id="websiteUrl"
-            class="required-field"
-            placeholder="https://test.com"
-            autocomplete="off"
-            required
-          />
-          <div class="required-hint">请填写你的网站链接，例如：https://test.com</div>
-        </div>
-        <div style="margin-top: 10px">
-          <label for="websiteContent" class="required-label" style="font-weight: 500; font-size: 12px">你的网站内容</label>
-          <textarea
-            id="websiteContent"
-            class="required-field"
-            rows="3"
-            placeholder="例如：test.com 是一个用于演示的网站。"
-            autocomplete="off"
-            required
-            style="
-              width: 100%;
-              padding: 10px 12px;
-              border-radius: 8px;
-              border: 1px solid #d1d5db;
-              font-size: 13px;
-              box-sizing: border-box;
-              outline: none;
-              resize: vertical;
-            "
-          ></textarea>
-          <div class="required-hint">请填写你的网站内容，这会用于生成评论文案。</div>
-        </div>
-
-        <div style="margin-top: 16px">
-          <label class="required-label" style="font-weight: 500; font-size: 12px">自动填表的个人信息（注册 / 评论表单）</label>
-          <div style="display: flex; gap: 12px; margin-top: 6px; flex-wrap: wrap">
-            <div style="flex: 1 1 160px">
-              <input
-                type="text"
-                id="userName"
-                class="required-field"
-                placeholder="姓名 / 昵称，例如：CloudHu"
-                autocomplete="off"
-                required
-              />
-              <div class="required-hint">请填写姓名或昵称。</div>
-            </div>
-            <div style="flex: 1 1 180px">
-              <input
-                type="email"
-                id="userEmail"
-                class="required-field"
-                placeholder="邮箱，例如：you@test.com"
-                autocomplete="off"
-                required
-              />
-              <div class="required-hint">请填写有效邮箱，例如：you@test.com</div>
-            </div>
-            <div style="flex: 1 1 180px">
-              <input
-                type="password"
-                id="userPassword"
-                placeholder="登录/注册时常用的密码（可选）"
-                autocomplete="new-password"
-              />
-            </div>
+          <div>
+            <label for="websiteContent">你的网站介绍 <span class="required">*</span></label>
+            <textarea
+              id="websiteContent"
+              placeholder="简要说明你的网站做什么、面向谁、解决什么问题。"
+            ></textarea>
           </div>
         </div>
       </div>
 
-      <div class="row">
-        <button id="saveSettingsBtn" class="btn btn-primary">保存</button>
-        <span id="settingsStatus" class="status">已保存</span>
-      </div>
-      
-      <!-- 批量外链评论入口 -->
-      <div style="margin-top: 24px; padding: 14px 16px; background: #eff6ff; border-radius: 10px; border: 1px solid #bfdbfe;">
-        <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 6px;">
-          <span style="font-size: 13px; font-weight: 700; color: #1d4ed8;">批量外链评论</span>
-          <span style="font-size: 11px; background: #dbeafe; color: #1d4ed8; padding: 2px 8px; border-radius: 999px;">NEW</span>
+      <div class="section">
+        <div class="section-title">自动填表信息</div>
+        <div class="section-desc">
+          插件会尝试把这些信息填写到评论/注册表单中。
         </div>
-        <div style="font-size: 13px; color: #374151; margin-bottom: 10px;">
-          上传 CSV 文件，批量打开目标页面，自动发送评论并记录结果。
+        <div class="grid two">
+          <div>
+            <label for="userName">昵称 / 姓名 <span class="required">*</span></label>
+            <input id="userName" type="text" placeholder="例如：CloudHu" autocomplete="off" />
+          </div>
+          <div>
+            <label for="userEmail">邮箱 <span class="required">*</span></label>
+            <input id="userEmail" type="email" placeholder="you@example.com" autocomplete="off" />
+          </div>
         </div>
-        <button id="openBatchBtn" class="btn btn-primary" style="padding: 8px 20px; font-size: 13px;">
-          📋 打开批量处理
-        </button>
-      </div>
-
-      <!-- 联系方式 -->
-      <div style="margin-top: 24px; padding: 14px 16px; background: #f0fdf4; border-radius: 10px; border: 1px solid #bbf7d0;">
-        <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 6px;">
-          <span style="font-size: 13px; font-weight: 700; color: #15803d;">联系作者</span>
-        </div>
-        <div style="font-size: 13px; color: #374151; line-height: 1.6;">
-          如有问题或建议，欢迎联系微信：<strong style="color: #15803d;">cloudhu2000</strong>
+        <div style="margin-top: 14px;">
+          <label for="userPassword">常用密码（可选）</label>
+          <input id="userPassword" type="password" placeholder="仅在需要自动填注册/登录表单时填写" autocomplete="new-password" />
         </div>
       </div>
 
+      <div class="actions">
+        <button id="saveSettingsBtn" class="btn btn-primary">保存设置</button>
+        <button id="openBatchBtn" class="btn btn-secondary">打开批量处理</button>
+        <button id="exportConfigBtn" class="btn btn-secondary">导出配置</button>
+        <button id="importConfigBtn" class="btn btn-secondary">导入配置</button>
+        <input type="file" id="importConfigFileInput" accept=".json" style="display: none;" />
+      </div>
+      <div id="settingsStatus" class="status"></div>
 
-
-      <!-- 配置导入/导出 -->
-      <div style="margin-top: 20px; padding: 14px 16px; background: #fffbeb; border-radius: 10px; border: 1px solid #fde68a;">
-        <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 6px;">
-          <span style="font-size: 13px; font-weight: 700; color: #b45309;">配置备份与恢复</span>
-        </div>
-        <div class="hint" style="margin-bottom: 10px;">
-          - 每次重新部署扩展后，配置会重置。请使用"导出配置"将当前设置保存为文件。
-        </div>
-        <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
-          <button id="exportConfigBtn" class="btn btn-secondary">导出配置</button>
-          <button id="importConfigBtn" class="btn btn-secondary">导入配置</button>
-          <input type="file" id="importConfigFileInput" accept=".json" style="display: none;" />
-          <span id="importExportStatus" class="status" style="color: #b45309;"></span>
+      <div class="link-card">
+        <div class="section-title" style="margin-bottom: 4px;">使用提醒</div>
+        <div class="footer">
+          1. AI 已经内置为火山引擎 Ark 模式，不需要在这里再填写接口。<br />
+          2. 保存设置后，去任意有评论框或注册表单的页面点击插件图标。<br />
+          3. 批量模式会从 CSV 中逐页打开链接，并尽量自动生成评论与提交。
         </div>
       </div>
     </div>
